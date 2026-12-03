@@ -312,6 +312,9 @@ function setupNavigation() {
                         if (typeof renderDashboard === 'function') {
                             renderDashboard();
                         }
+                        if (typeof refreshLotsFromServer === 'function') {
+                            refreshLotsFromServer(true);
+                        }
                     }
                     if (target === 'romaneio-livre') {
                         if (typeof initRomaneioLivreTab === 'function') {
@@ -4412,28 +4415,6 @@ function setRomaneioLivreHeaderInputs(data = {}) {
     setVal('roml-ajudante', data.ajudante || '');
 }
 
-async function populateRomaneioLivreModelosDatalist() {
-    const datalist = document.getElementById('roml-modelos-datalist');
-    if (!datalist) return;
-    try {
-        const models = [];
-        const saved = await dbModelos.getItem('lista');
-        if (Array.isArray(saved) && saved.length > 0) {
-            saved.forEach(m => {
-                const name = typeof m === 'object' ? m.name : m;
-                if (name) models.push(name);
-            });
-        }
-        if (models.length === 0) {
-            defaultModels.forEach(m => models.push(m.name));
-        }
-        models.sort();
-        datalist.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
-    } catch (e) {
-        datalist.innerHTML = defaultModels.map(m => `<option value="${escapeHtml(m.name)}"></option>`).join('');
-    }
-}
-
 function saveRomaneioLivreDraftLocal() {
     try {
         const draft = {
@@ -4480,7 +4461,6 @@ function updateRomaneioLivreEditingBadge() {
 }
 
 function initRomaneioLivreTab() {
-    populateRomaneioLivreModelosDatalist();
     const dtInput = document.getElementById('roml-datahora');
     if (dtInput && !dtInput.value.trim()) {
         if (!loadRomaneioLivreDraftLocal()) {
@@ -4586,48 +4566,49 @@ function setupRomaneioLivreListeners() {
 }
 
 function handleAddOrUpdateRomaneioLivreItem() {
-    const palletEl = document.getElementById('roml-item-pallet');
     const modeloEl = document.getElementById('roml-item-modelo');
-    const caixasEl = document.getElementById('roml-item-caixas');
     const qtdEl = document.getElementById('roml-item-qtd');
+    const palletEl = document.getElementById('roml-item-pallet');
     const editIdxEl = document.getElementById('roml-edit-item-index');
 
-    const rawPallet = palletEl ? palletEl.value.trim().toUpperCase() : '';
     const model = modeloEl ? modeloEl.value.trim().toUpperCase() : '';
-    const boxes = caixasEl && caixasEl.value !== '' ? Math.max(0, parseInt(caixasEl.value, 10) || 0) : 0;
     const units = qtdEl && qtdEl.value !== '' ? Math.max(1, parseInt(qtdEl.value, 10) || 1) : 1;
+    let rawPallet = palletEl ? palletEl.value.trim().toUpperCase() : '';
 
-    if (!rawPallet) {
-        if (typeof showToast === 'function') showToast('Informe o Pallet / Código ou Identificação do item.', 'warning');
-        if (palletEl) palletEl.focus();
+    if (!model) {
+        if (typeof showToast === 'function') showToast('Informe a Descrição / Modelo do item.', 'warning');
+        if (modeloEl) modeloEl.focus();
         return;
     }
-    if (!model) {
-        if (typeof showToast === 'function') showToast('Informe o Modelo ou Descrição do item.', 'warning');
-        if (modeloEl) modeloEl.focus();
+    if (!units || units <= 0) {
+        if (typeof showToast === 'function') showToast('Informe uma Quantidade válida (maior que 0).', 'warning');
+        if (qtdEl) qtdEl.focus();
         return;
     }
 
     const editIndex = editIdxEl ? parseInt(editIdxEl.value, 10) : -1;
+    const pad = n => String(n).padStart(2, '0');
+    if (!rawPallet) {
+        const num = editIndex >= 0 ? editIndex + 1 : (romaneioLivreState.items.length + 1);
+        rawPallet = `PLT ${pad(num)}`;
+    }
 
     if (editIndex >= 0 && editIndex < romaneioLivreState.items.length) {
         romaneioLivreState.items[editIndex] = {
             ...romaneioLivreState.items[editIndex],
-            palletId: rawPallet,
             model,
-            boxes,
-            units
+            units,
+            palletId: rawPallet
         };
         if (typeof showToast === 'function') showToast(`Item #${editIndex + 1} atualizado!`, 'success');
     } else {
         romaneioLivreState.items.push({
             id: 'ITEM-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-            palletId: rawPallet,
             model,
-            boxes,
-            units
+            units,
+            palletId: rawPallet
         });
-        if (typeof showToast === 'function') showToast(`Item "${rawPallet}" adicionado ao romaneio!`, 'success');
+        if (typeof showToast === 'function') showToast(`Item "${model}" (${units} un) adicionado!`, 'success');
     }
 
     resetRomaneioLivreItemForm();
@@ -4635,15 +4616,19 @@ function handleAddOrUpdateRomaneioLivreItem() {
     renderRomaneioLivreItemsTable();
     renderRomaneioLivrePreview();
 
-    if (palletEl) palletEl.focus();
+    if (modeloEl) modeloEl.focus();
 }
 
 function resetRomaneioLivreItemForm() {
+    const modeloEl = document.getElementById('roml-item-modelo');
+    const qtdEl = document.getElementById('roml-item-qtd');
     const palletEl = document.getElementById('roml-item-pallet');
     const editIdxEl = document.getElementById('roml-edit-item-index');
     const btnSubmit = document.getElementById('btn-roml-submit-item');
     const btnCancel = document.getElementById('btn-roml-cancel-edit-item');
 
+    if (modeloEl) modeloEl.value = '';
+    if (qtdEl) qtdEl.value = '1';
     if (palletEl) palletEl.value = '';
     if (editIdxEl) editIdxEl.value = '-1';
     if (btnSubmit) {
@@ -4658,18 +4643,16 @@ function editarItemRomaneioLivre(index) {
     const item = romaneioLivreState.items[index];
     if (!item) return;
 
-    const palletEl = document.getElementById('roml-item-pallet');
     const modeloEl = document.getElementById('roml-item-modelo');
-    const caixasEl = document.getElementById('roml-item-caixas');
     const qtdEl = document.getElementById('roml-item-qtd');
+    const palletEl = document.getElementById('roml-item-pallet');
     const editIdxEl = document.getElementById('roml-edit-item-index');
     const btnSubmit = document.getElementById('btn-roml-submit-item');
     const btnCancel = document.getElementById('btn-roml-cancel-edit-item');
 
-    if (palletEl) palletEl.value = item.palletId || '';
     if (modeloEl) modeloEl.value = item.model || '';
-    if (caixasEl) caixasEl.value = item.boxes !== undefined ? item.boxes : 1;
     if (qtdEl) qtdEl.value = item.units !== undefined ? item.units : 1;
+    if (palletEl) palletEl.value = item.palletId || '';
     if (editIdxEl) editIdxEl.value = String(index);
 
     if (btnSubmit) {
@@ -4678,7 +4661,7 @@ function editarItemRomaneioLivre(index) {
         btnSubmit.style.borderColor = '#3b82f6';
     }
     if (btnCancel) btnCancel.classList.remove('hidden');
-    if (palletEl) palletEl.focus();
+    if (modeloEl) modeloEl.focus();
 }
 
 function removerItemRomaneioLivre(index) {
@@ -4695,10 +4678,9 @@ function duplicarItemRomaneioLivre(index) {
     if (!item) return;
     romaneioLivreState.items.splice(index + 1, 0, {
         id: 'ITEM-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-        palletId: item.palletId,
         model: item.model,
-        boxes: item.boxes,
-        units: item.units
+        units: item.units,
+        palletId: item.palletId
     });
     saveRomaneioLivreDraftLocal();
     renderRomaneioLivreItemsTable();
@@ -4711,17 +4693,16 @@ function renderRomaneioLivreItemsTable() {
     if (!tbody) return;
 
     const items = romaneioLivreState.items || [];
-    const totalBoxes = items.reduce((acc, it) => acc + (Number(it.boxes) || 0), 0);
     const totalUnits = items.reduce((acc, it) => acc + (Number(it.units) || 0), 0);
 
     if (resumoBar) {
-        resumoBar.textContent = `${items.length} ${items.length === 1 ? 'volume' : 'volumes'} · ${totalBoxes} ${totalBoxes === 1 ? 'caixa' : 'caixas'} · ${totalUnits} ${totalUnits === 1 ? 'peça' : 'peças'}`;
+        resumoBar.textContent = `${items.length} ${items.length === 1 ? 'item' : 'itens'} · ${totalUnits} ${totalUnits === 1 ? 'peça' : 'peças'}`;
     }
 
     if (items.length === 0) {
         tbody.innerHTML = `
             <tr>
-                <td colspan="6" style="padding: 22px; text-align: center; color: var(--text-secondary);">
+                <td colspan="5" style="padding: 22px; text-align: center; color: var(--text-secondary);">
                     Nenhum item adicionado ainda. Preencha os campos acima e clique em <strong>"Adicionar Item"</strong>.
                 </td>
             </tr>
@@ -4733,10 +4714,9 @@ function renderRomaneioLivreItemsTable() {
     tbody.innerHTML = items.map((item, idx) => `
         <tr style="border-bottom: 1px solid rgba(255,255,255,0.06);">
             <td style="padding: 8px 10px; font-weight: 700; color: var(--text-secondary);">${pad(idx + 1)}</td>
-            <td style="padding: 8px 10px; font-family: monospace; font-weight: 700; color: #60a5fa;">${escapeHtml(item.palletId)}</td>
-            <td style="padding: 8px 10px; font-weight: 600;">${escapeHtml(item.model)}</td>
-            <td style="padding: 8px 10px; text-align: center; color: #fcd34d; font-weight: 700;">${item.boxes} cx</td>
-            <td style="padding: 8px 10px; text-align: center; color: #6ee7b7; font-weight: 700;">${item.units}</td>
+            <td style="padding: 8px 10px; font-weight: 600; color: #fff;">${escapeHtml(item.model)}</td>
+            <td style="padding: 8px 10px; text-align: center; color: #6ee7b7; font-weight: 700; font-size: 0.95rem;">${item.units}</td>
+            <td style="padding: 8px 10px; font-family: monospace; font-weight: 600; color: #60a5fa;">${escapeHtml(item.palletId || '—')}</td>
             <td style="padding: 8px 10px; text-align: right; white-space: nowrap;">
                 <button type="button" onclick="editarItemRomaneioLivre(${idx})" class="btn btn-secondary" style="padding: 3px 8px; font-size: 0.75rem; margin-right: 4px;" title="Editar linha">✏️</button>
                 <button type="button" onclick="duplicarItemRomaneioLivre(${idx})" class="btn btn-secondary" style="padding: 3px 8px; font-size: 0.75rem; margin-right: 4px;" title="Duplicar linha">📋</button>
@@ -4786,39 +4766,36 @@ function buildRomaneioLivreHtml() {
     const items = romaneioLivreState.items || [];
     const pad = n => String(n).padStart(2, '0');
     const numItems = items.length;
-    const volumeStr = header.volume ? header.volume : `${pad(numItems)} ${numItems === 1 ? 'PALLET' : 'PALLETS'}`;
+    const volumeStr = header.volume ? header.volume : `${pad(numItems)} ${numItems === 1 ? 'VOLUME' : 'VOLUMES'}`;
     const loteIdent = header.loteIdent || `LIVRE_${new Date().getFullYear().toString().slice(-2)}`;
 
     let totalUnits = 0;
-    let totalBoxes = 0;
     const modelMap = {};
 
     const rowsHtml = items.length > 0 ? items.map((it, idx) => {
-        const boxes = Number(it.boxes) || 0;
         const units = Number(it.units) || 0;
-        totalBoxes += boxes;
         totalUnits += units;
 
-        const mName = (it.model || 'MODELO NÃO ESPECIFICADO').trim();
+        const mName = (it.model || 'NÃO ESPECIFICADO').trim();
         if (!modelMap[mName]) {
-            modelMap[mName] = { pallets: 0, boxes: 0, units: 0 };
+            modelMap[mName] = { pallets: 0, units: 0 };
         }
         modelMap[mName].pallets += 1;
-        modelMap[mName].boxes += boxes;
         modelMap[mName].units += units;
+
+        const palletDisplay = it.palletId ? it.palletId : `PLT ${pad(idx + 1)}`;
 
         return `
             <tr>
-                <td style="border:1px solid #000;padding:5px 6px;text-align:center;font-size:12px;font-weight:bold;color:#000;">${pad(idx + 1)}</td>
-                <td class="pallet-code-cell" style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:12px;font-family:monospace,Arial,sans-serif;font-weight:bold;color:#000;word-break:break-all;">${escapeHtml(it.palletId)}</td>
-                <td style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:11.5px;color:#000;">${escapeHtml(mName)}</td>
-                <td style="border:1px solid #000;padding:5px 6px;text-align:center;font-size:12px;font-weight:bold;color:#92400e;">${boxes} cx</td>
-                <td style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:12px;font-weight:bold;color:#000;">${units}</td>
+                <td style="border:1px solid #000;padding:6px 6px;text-align:center;font-size:12px;font-weight:bold;color:#000;">${pad(idx + 1)}</td>
+                <td style="border:1px solid #000;padding:6px 10px;text-align:left;font-size:12px;font-weight:600;color:#000;">${escapeHtml(mName)}</td>
+                <td style="border:1px solid #000;padding:6px 8px;text-align:center;font-size:12px;font-weight:bold;color:#000;">${units}</td>
+                <td class="pallet-code-cell" style="border:1px solid #000;padding:6px 8px;text-align:center;font-size:12px;font-family:monospace,Arial,sans-serif;font-weight:bold;color:#000;word-break:break-all;">${escapeHtml(palletDisplay)}</td>
             </tr>
         `;
     }).join('') : `
         <tr>
-            <td colspan="5" style="border:1px solid #000;padding:14px;text-align:center;font-size:12px;color:#64748b;">Nenhum item adicionado ao romaneio ainda.</td>
+            <td colspan="4" style="border:1px solid #000;padding:16px;text-align:center;font-size:12px;color:#64748b;">Nenhum item adicionado ao romaneio ainda.</td>
         </tr>
     `;
 
@@ -4827,7 +4804,6 @@ function buildRomaneioLivreHtml() {
         <tr>
             <td style="border:1px solid #000;padding:5px 8px;font-size:11.5px;font-weight:600;color:#000;">${escapeHtml(mName)}</td>
             <td style="border:1px solid #000;padding:5px 6px;text-align:center;font-size:11.5px;color:#000;">${mData.pallets}</td>
-            <td style="border:1px solid #000;padding:5px 6px;text-align:center;font-size:11.5px;font-weight:bold;color:#92400e;">${mData.boxes} cx</td>
             <td style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;">${mData.units}</td>
         </tr>
     `).join('');
@@ -4900,22 +4876,18 @@ function buildRomaneioLivreHtml() {
             </div>
 
             <!-- Cards Resumo -->
-            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px;margin-bottom:12px;">
-                <div style="border:1px solid #000;padding:5px;text-align:center;background:#f8fafc;border-radius:3px;">
-                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Pallets Físicos</div>
-                    <div style="font-size:15px;font-weight:900;color:#1e3a8a;">${pad(numItems)}</div>
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:16px;margin-bottom:12px;">
+                <div style="border:1px solid #000;padding:6px;text-align:center;background:#f8fafc;border-radius:3px;">
+                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Total Volumes / Itens</div>
+                    <div style="font-size:16px;font-weight:900;color:#1e3a8a;">${pad(numItems)}</div>
                 </div>
-                <div style="border:1px solid #000;padding:5px;text-align:center;background:#f8fafc;border-radius:3px;">
-                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Itens / Volumes</div>
-                    <div style="font-size:15px;font-weight:900;color:#581c87;">${pad(numItems)}</div>
+                <div style="border:1px solid #000;padding:6px;text-align:center;background:#f8fafc;border-radius:3px;">
+                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Total de Peças</div>
+                    <div style="font-size:16px;font-weight:900;color:#065f46;">${totalUnits}</div>
                 </div>
-                <div style="border:1px solid #000;padding:5px;text-align:center;background:#f8fafc;border-radius:3px;">
-                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Total Caixas</div>
-                    <div style="font-size:15px;font-weight:900;color:#92400e;">${totalBoxes}</div>
-                </div>
-                <div style="border:1px solid #000;padding:5px;text-align:center;background:#f8fafc;border-radius:3px;">
-                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Total Peças</div>
-                    <div style="font-size:15px;font-weight:900;color:#065f46;">${totalUnits}</div>
+                <div style="border:1px solid #000;padding:6px;text-align:center;background:#f8fafc;border-radius:3px;">
+                    <div style="font-size:9.5px;font-weight:bold;text-transform:uppercase;color:#475569;">Lote / Tabela</div>
+                    <div style="font-size:14px;font-weight:900;color:#581c87;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(loteIdent)}</div>
                 </div>
             </div>
 
@@ -4924,19 +4896,18 @@ function buildRomaneioLivreHtml() {
                 <table style="width:100%;border-collapse:collapse;border:1.5px solid #000;font-family:Arial,Helvetica,sans-serif;">
                     <thead>
                         <tr style="background:#D9E1F2;">
-                            <th style="border:1px solid #000;padding:5px 4px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:38px;">PLT</th>
-                            <th style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;">PALLETS LOTE ${escapeHtml(loteIdent)}</th>
-                            <th style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;">MODELO</th>
-                            <th style="border:1px solid #000;padding:5px 6px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:55px;">CXS</th>
-                            <th style="border:1px solid #000;padding:5px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:65px;">QTD</th>
+                            <th style="border:1px solid #000;padding:6px 6px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:40px;">#</th>
+                            <th style="border:1px solid #000;padding:6px 10px;text-align:left;font-size:11.5px;font-weight:bold;color:#000;">DESCRIÇÃO / MODELO</th>
+                            <th style="border:1px solid #000;padding:6px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:95px;">QUANTIDADE</th>
+                            <th style="border:1px solid #000;padding:6px 8px;text-align:center;font-size:11.5px;font-weight:bold;color:#000;width:150px;">PALLET / IDENT.</th>
                         </tr>
                     </thead>
                     <tbody>
                         ${rowsHtml}
                         <tr style="background:#ffffff;font-weight:bold;">
-                            <td colspan="3" style="border:1.5px solid #000;padding:6px 8px;text-align:center;font-size:12px;color:#000;">TOTAL GERAL (${pad(numItems)} ${numItems === 1 ? 'VOLUME' : 'VOLUMES'})</td>
-                            <td style="border:1.5px solid #000;padding:6px 6px;text-align:center;font-size:12px;color:#92400e;">${totalBoxes} cx</td>
-                            <td style="border:1.5px solid #000;padding:6px 8px;text-align:center;font-size:12px;color:#000;">${totalUnits}</td>
+                            <td colspan="2" style="border:1.5px solid #000;padding:7px 10px;text-align:center;font-size:12px;color:#000;">TOTAL GERAL (${pad(numItems)} ${numItems === 1 ? 'VOLUME' : 'VOLUMES'})</td>
+                            <td style="border:1.5px solid #000;padding:7px 8px;text-align:center;font-size:12.5px;color:#065f46;">${totalUnits}</td>
+                            <td style="border:1.5px solid #000;padding:7px 8px;text-align:center;font-size:11px;color:#64748b;">—</td>
                         </tr>
                     </tbody>
                 </table>
@@ -4945,24 +4916,22 @@ function buildRomaneioLivreHtml() {
             ${modelEntries.length > 0 ? `
             <div style="margin-top:14px;border:1.5px solid #000;border-radius:3px;overflow:hidden;">
                 <div style="background:#E2E8F0;padding:5px 10px;font-size:11px;font-weight:bold;color:#000;border-bottom:1px solid #000;">
-                    📋 RESUMO CONSOLIDADO POR MODELO DE EQUIPAMENTO (AUDITORIA / NOTA FISCAL):
+                    📋 RESUMO CONSOLIDADO POR DESCRIÇÃO / MODELO:
                 </div>
                 <table style="width:100%;border-collapse:collapse;font-size:11.5px;color:#000;font-family:Arial,Helvetica,sans-serif;">
                     <thead>
                         <tr style="background:#f8fafc;border-bottom:1px solid #000;">
-                            <th style="border:1px solid #000;padding:5px 8px;text-align:left;font-weight:bold;color:#000;">MODELO / EQUIPAMENTO</th>
-                            <th style="border:1px solid #000;padding:5px 6px;text-align:center;font-weight:bold;width:75px;color:#000;">PALLETS</th>
-                            <th style="border:1px solid #000;padding:5px 6px;text-align:center;font-weight:bold;width:75px;color:#000;">CAIXAS</th>
-                            <th style="border:1px solid #000;padding:5px 8px;text-align:center;font-weight:bold;width:85px;color:#000;">TOTAL PEÇAS</th>
+                            <th style="border:1px solid #000;padding:5px 8px;text-align:left;font-weight:bold;color:#000;">DESCRIÇÃO / MODELO</th>
+                            <th style="border:1px solid #000;padding:5px 6px;text-align:center;font-weight:bold;width:100px;color:#000;">VOLUMES</th>
+                            <th style="border:1px solid #000;padding:5px 8px;text-align:center;font-weight:bold;width:110px;color:#000;">TOTAL PEÇAS</th>
                         </tr>
                     </thead>
                     <tbody>
                         ${modelRowsHtml}
                         <tr style="font-weight:bold;background:#ffffff;border-top:1.5px solid #000;">
-                            <td style="border:1px solid #000;padding:5px 8px;color:#000;">TOTAL GERAL DO LOTE</td>
+                            <td style="border:1px solid #000;padding:5px 8px;color:#000;">TOTAL GERAL</td>
                             <td style="border:1px solid #000;padding:5px 6px;text-align:center;color:#000;">${pad(numItems)}</td>
-                            <td style="border:1px solid #000;padding:5px 6px;text-align:center;color:#92400e;">${totalBoxes} cx</td>
-                            <td style="border:1px solid #000;padding:5px 8px;text-align:center;color:#000;">${totalUnits}</td>
+                            <td style="border:1px solid #000;padding:5px 8px;text-align:center;color:#065f46;">${totalUnits}</td>
                         </tr>
                     </tbody>
                 </table>
@@ -5005,63 +4974,60 @@ function exportRomaneioLivreXLSX() {
     const items = romaneioLivreState.items || [];
     const pad = n => String(n).padStart(2, '0');
     const numItems = items.length;
-    const volumeStr = header.volume ? header.volume : `${pad(numItems)} ${numItems === 1 ? 'PALLET' : 'PALLETS'}`;
+    const volumeStr = header.volume ? header.volume : `${pad(numItems)} ${numItems === 1 ? 'VOLUME' : 'VOLUMES'}`;
     const loteIdent = header.loteIdent || `LIVRE_${new Date().getFullYear().toString().slice(-2)}`;
 
     const aoa = [
-        ['CTDI', '', '', '', ''],
-        ['RESPONSÁVEL EXPEDIÇÃO:', header.responsavel || '', '', '', ''],
-        ['DATA E HORA:', header.dataHora || '', '', '', ''],
-        ['CLIENTE:', header.cliente || 'TIM', '', '', ''],
-        ['DESTINO:', header.destino || '', '', '', ''],
-        ['NF:', header.nf || '', '', '', ''],
-        ['', '', '', '', ''],
-        ['NATUREZA OPERAÇÃO:', header.natureza || 'RETORNO DE CONSERTO', '', '', ''],
-        ['', '', '', '', ''],
-        ['VOLUME:', volumeStr, '', '', ''],
-        ['TRANSPORTADORA:', header.transportadora || '', '', '', ''],
-        ['MOTORISTA:', header.motorista || '', '', '', ''],
-        ['RG/CPF:', header.rgCpf || '', '', '', ''],
-        ['PLACA VEÍCULO:', header.placa || '', '', '', ''],
-        ['AJUDANTE:', header.ajudante || '', '', '', ''],
-        ['ASSINATURA:', '', '', '', ''],
-        ['', '', '', '', ''],
-        ['PLT', 'PALLETS LOTE ' + loteIdent, 'MODELO', 'CAIXAS', 'QTD']
+        ['CTDI', '', '', ''],
+        ['RESPONSÁVEL EXPEDIÇÃO:', header.responsavel || '', '', ''],
+        ['DATA E HORA:', header.dataHora || '', '', ''],
+        ['CLIENTE:', header.cliente || 'TIM', '', ''],
+        ['DESTINO:', header.destino || '', '', ''],
+        ['NF:', header.nf || '', '', ''],
+        ['', '', '', ''],
+        ['NATUREZA OPERAÇÃO:', header.natureza || 'RETORNO DE CONSERTO', '', ''],
+        ['', '', '', ''],
+        ['VOLUME:', volumeStr, '', ''],
+        ['TRANSPORTADORA:', header.transportadora || '', '', ''],
+        ['MOTORISTA:', header.motorista || '', '', ''],
+        ['RG/CPF:', header.rgCpf || '', '', ''],
+        ['PLACA VEÍCULO:', header.placa || '', '', ''],
+        ['AJUDANTE:', header.ajudante || '', '', ''],
+        ['ASSINATURA:', '', '', ''],
+        ['', '', '', ''],
+        ['#', 'DESCRIÇÃO / MODELO', 'QUANTIDADE', 'PALLET / IDENTIFICAÇÃO']
     ];
 
     let totalUnits = 0;
-    let totalBoxes = 0;
     const modelMap = {};
 
     items.forEach((it, idx) => {
-        const boxes = Number(it.boxes) || 0;
         const units = Number(it.units) || 0;
-        totalBoxes += boxes;
         totalUnits += units;
-        const mName = (it.model || 'MODELO NÃO ESPECIFICADO').trim();
+        const mName = (it.model || 'NÃO ESPECIFICADO').trim();
+        const pId = it.palletId ? it.palletId : `PLT ${pad(idx + 1)}`;
 
-        aoa.push([pad(idx + 1), it.palletId || '', mName, boxes, units]);
+        aoa.push([pad(idx + 1), mName, units, pId]);
 
         if (!modelMap[mName]) {
-            modelMap[mName] = { pallets: 0, boxes: 0, units: 0 };
+            modelMap[mName] = { pallets: 0, units: 0 };
         }
         modelMap[mName].pallets += 1;
-        modelMap[mName].boxes += boxes;
         modelMap[mName].units += units;
     });
 
-    aoa.push(['TOTAL GERAL', `${pad(numItems)} VOLUMES`, '', totalBoxes, totalUnits]);
-    aoa.push(['', '', '', '', '']);
-    aoa.push(['RESUMO CONSOLIDADO POR MODELO (AUDITORIA / NOTA FISCAL)', '', '', '', '']);
-    aoa.push(['MODELO / EQUIPAMENTO', '', 'PALLETS', 'CAIXAS', 'TOTAL PEÇAS']);
+    aoa.push(['TOTAL GERAL', `${pad(numItems)} VOLUMES`, totalUnits, '']);
+    aoa.push(['', '', '', '']);
+    aoa.push(['RESUMO CONSOLIDADO POR DESCRIÇÃO / MODELO', '', '', '']);
+    aoa.push(['DESCRIÇÃO / MODELO', 'VOLUMES', 'TOTAL PEÇAS', '']);
 
     Object.entries(modelMap).forEach(([mName, mData]) => {
-        aoa.push([mName, '', mData.pallets, mData.boxes, mData.units]);
+        aoa.push([mName, mData.pallets, mData.units, '']);
     });
-    aoa.push(['TOTAL GERAL DO LOTE', '', pad(numItems), totalBoxes, totalUnits]);
+    aoa.push(['TOTAL GERAL', pad(numItems), totalUnits, '']);
 
     const ws = XLSX.utils.aoa_to_sheet(aoa);
-    ws['!cols'] = [{ wch: 10 }, { wch: 38 }, { wch: 28 }, { wch: 12 }, { wch: 14 }];
+    ws['!cols'] = [{ wch: 8 }, { wch: 38 }, { wch: 16 }, { wch: 28 }];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Romaneio Livre');
     const cleanIdent = String(loteIdent).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -5163,9 +5129,8 @@ async function loadRomaneioLivreHistory() {
                 </td>
                 <td style="padding: 8px 10px; font-family: monospace;">${escapeHtml(h.nf || '—')}</td>
                 <td style="padding: 8px 10px; text-align: center;">
-                    <span style="color: #fcd34d; font-weight: 700;">${items.length} vol</span> ·
-                    <span style="color: #93c5fd;">${totalBoxes} cx</span> ·
-                    <span style="color: #6ee7b7; font-weight: 700;">${totalUnits} pçs</span>
+                    <span style="color: #fcd34d; font-weight: 700;">${items.length} ${items.length === 1 ? 'item' : 'itens'}</span> ·
+                    <span style="color: #6ee7b7; font-weight: 700;">${totalUnits} ${totalUnits === 1 ? 'peça' : 'peças'}</span>
                 </td>
                 <td style="padding: 8px 10px; text-align: right; white-space: nowrap;">
                     <button type="button" onclick="carregarRomaneioLivreSalvo('${escapeHtml(rom.id)}')" class="btn btn-primary" style="padding: 4px 10px; font-size: 0.75rem; background: #3b82f6; border-color: #3b82f6; margin-right: 4px;" title="Abrir para visualizar, editar ou imprimir">📂 Abrir</button>
@@ -5211,4 +5176,58 @@ async function excluirRomaneioLivreSalvo(id) {
         console.warn('Erro ao excluir romaneio livre:', err);
     }
 }
+
+// ============================================================
+// SINCRONIZAÇÃO EM TEMPO REAL MULTI-PC (PINTURA & GARANTIA)
+// ============================================================
+(function setupPinturaGarantiaRealtime() {
+    let pinturaTimer = null;
+    let garantiaTimer = null;
+
+    function refreshPinturaIfActive() {
+        const tab = document.getElementById('expedicao-pintura');
+        if (!tab || !tab.classList.contains('active')) return;
+        if (typeof currentExpedicaoPallet !== 'undefined' && currentExpedicaoPallet && currentExpedicaoPallet.codigo_pallet && typeof selecionarPalletAberto === 'function') {
+            selecionarPalletAberto(currentExpedicaoPallet.codigo_pallet);
+        } else if (typeof loadActivePallet === 'function') {
+            loadActivePallet();
+        }
+    }
+
+    function refreshGarantiaIfActive() {
+        const tab = document.getElementById('expedicao-garantia');
+        if (!tab || !tab.classList.contains('active')) return;
+        if (typeof currentGarantiaPallet !== 'undefined' && currentGarantiaPallet && currentGarantiaPallet.codigo_pallet && typeof selecionarPalletGarantiaAberto === 'function') {
+            selecionarPalletGarantiaAberto(currentGarantiaPallet.codigo_pallet);
+        } else if (typeof loadActivePalletGarantia === 'function') {
+            loadActivePalletGarantia();
+        }
+    }
+
+    if (typeof EventSource !== 'undefined') {
+        if (!window.__PRE_ALERTA_SSE_LISTENERS) {
+            window.__PRE_ALERTA_SSE_LISTENERS = new Set();
+        }
+        window.__PRE_ALERTA_SSE_LISTENERS.add((evt) => {
+            try {
+                const data = JSON.parse(evt.data);
+                if (data.channel === 'expedicao-pintura') {
+                    if (pinturaTimer) clearTimeout(pinturaTimer);
+                    pinturaTimer = setTimeout(refreshPinturaIfActive, 150);
+                } else if (data.channel === 'expedicao-garantia') {
+                    if (garantiaTimer) clearTimeout(garantiaTimer);
+                    garantiaTimer = setTimeout(refreshGarantiaIfActive, 150);
+                }
+            } catch (_) {}
+        });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            refreshPinturaIfActive();
+            refreshGarantiaIfActive();
+        }
+    });
+})();
+
 

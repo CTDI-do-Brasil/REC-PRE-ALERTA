@@ -234,6 +234,8 @@ async function ensureDBAndMinIO() {
       status TEXT DEFAULT 'aberto',
       created_at TEXT,
       groups JSONB NOT NULL DEFAULT '[]'::jsonb,
+      pending_pallets JSONB NOT NULL DEFAULT '[]'::jsonb,
+      version INTEGER NOT NULL DEFAULT 1,
       expedition_data JSONB,
       usuario TEXT,
       importacao_id TEXT,
@@ -242,6 +244,8 @@ async function ensureDBAndMinIO() {
     )`);
     await client.query(`ALTER TABLE expedicao_tim_lotes ADD COLUMN IF NOT EXISTS importacao_id TEXT`);
     await client.query(`ALTER TABLE expedicao_tim_lotes ADD COLUMN IF NOT EXISTS importacao_arquivo TEXT`);
+    await client.query(`ALTER TABLE expedicao_tim_lotes ADD COLUMN IF NOT EXISTS pending_pallets JSONB NOT NULL DEFAULT '[]'::jsonb`);
+    await client.query(`ALTER TABLE expedicao_tim_lotes ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_expedicao_lotes_importacao ON expedicao_tim_lotes(importacao_id)`);
 
     await client.query(`CREATE TABLE IF NOT EXISTS expedicao_tim_config (
@@ -2235,6 +2239,7 @@ app.post('/api/expedicao-pintura/bipar', async (req, res) => {
       [codPallet]
     );
 
+    broadcastRealtimeEvent('expedicao-pintura', { action: 'bipar', codigo_pallet: codPallet });
     res.json({
       success: true,
       item: insertRes.rows[0],
@@ -2284,6 +2289,7 @@ app.post('/api/expedicao-pintura/fechar-pallet', async (req, res) => {
     `, [codPallet]);
 
     console.log(`Pallet ${codPallet} fechado. ${updateRecRes.rowCount} unidades com status atualizado para 'Aguardando retorno de pintura'.`);
+    broadcastRealtimeEvent('expedicao-pintura', { action: 'fechar', codigo_pallet: codPallet });
     res.json({
       success: true,
       message: `Pallet ${codPallet} fechado com sucesso. ${updateRecRes.rowCount} unidades atualizadas para 'Aguardando retorno de pintura'.`,
@@ -2381,6 +2387,7 @@ app.post('/api/expedicao-pintura/reabrir-pallet', async (req, res) => {
     `, [codPallet]);
 
     console.log(`Pallet ${codPallet} reaberto. ${recRes.rowCount} unidades atualizadas para 'Em pallet'.`);
+    broadcastRealtimeEvent('expedicao-pintura', { action: 'reabrir', codigo_pallet: codPallet });
     res.json({
       success: true,
       message: `Pallet ${codPallet} reaberto com sucesso. Status das unidades alterado para 'Em pallet'.`,
@@ -2423,6 +2430,7 @@ app.delete('/api/expedicao-pintura/item/:id', async (req, res) => {
     `, [item.codigo_pallet]);
 
     console.log(`Item ${item.serial_number} removido do pallet ${item.codigo_pallet}. Status revertido para 'Recebida'.`);
+    broadcastRealtimeEvent('expedicao-pintura', { action: 'remover_item', codigo_pallet: item.codigo_pallet });
     res.json({ success: true, codigo_pallet: item.codigo_pallet, serial: item.serial_number });
   } catch (err) {
     console.error('Error removing item:', err);
@@ -2701,6 +2709,7 @@ app.post('/api/expedicao-garantia/bipar', async (req, res) => {
       [codPallet]
     );
 
+    broadcastRealtimeEvent('expedicao-garantia', { action: 'bipar', codigo_pallet: codPallet });
     res.json({
       success: true,
       item: insertRes.rows[0],
@@ -2750,6 +2759,7 @@ app.post('/api/expedicao-garantia/fechar-pallet', async (req, res) => {
     `, [codPallet]);
 
     console.log(`Pallet Garantia ${codPallet} fechado. ${updateRecRes.rowCount} unidades com status atualizado para 'Aguardando retorno de pintura (Garantia)'.`);
+    broadcastRealtimeEvent('expedicao-garantia', { action: 'fechar', codigo_pallet: codPallet });
     res.json({
       success: true,
       message: `Pallet Garantia ${codPallet} fechado com sucesso. ${updateRecRes.rowCount} unidades atualizadas para 'Aguardando retorno de pintura (Garantia)'.`,
@@ -2798,6 +2808,7 @@ app.post('/api/expedicao-garantia/reabrir-pallet', async (req, res) => {
     `, [codPallet]);
 
     console.log(`Pallet Garantia ${codPallet} reaberto. ${recRes.rowCount} unidades atualizadas para 'Em Pallet (Garantia)'.`);
+    broadcastRealtimeEvent('expedicao-garantia', { action: 'reabrir', codigo_pallet: codPallet });
     res.json({
       success: true,
       message: `Pallet Garantia ${codPallet} reaberto com sucesso. Status das unidades alterado para 'Em Pallet (Garantia)'.`,
@@ -2840,6 +2851,7 @@ app.delete('/api/expedicao-garantia/item/:id', async (req, res) => {
     `, [item.codigo_pallet]);
 
     console.log(`Item ${item.serial_number} removido do pallet de garantia ${item.codigo_pallet}. Status revertido para 'Retorno de Pintura'.`);
+    broadcastRealtimeEvent('expedicao-garantia', { action: 'remover_item', codigo_pallet: item.codigo_pallet });
     res.json({ success: true, codigo_pallet: item.codigo_pallet, serial: item.serial_number });
   } catch (err) {
     console.error('Error removing item from garantia pallet:', err);
@@ -4015,10 +4027,314 @@ async function listExpedicaoMinio(prefix = '') {
   });
 }
 
-// Função auxiliar para padronizar palletId
+// ============================================================
+// TEMPO REAL (SSE) & CONCORRÊNCIA MULTI-PC
+// ============================================================
+const realtimeClients = new Set();
+let expedicaoTimRevision = Date.now();
+
+function broadcastRealtimeEvent(channel, payload = {}) {
+  if (channel === 'expedicao-tim') {
+    expedicaoTimRevision = Date.now();
+  }
+  const msg = JSON.stringify({
+    channel,
+    revision: expedicaoTimRevision,
+    ts: Date.now(),
+    ...payload
+  });
+  for (const res of realtimeClients) {
+    try {
+      res.write(`event: update\ndata: ${msg}\n\n`);
+    } catch (e) {
+      realtimeClients.delete(res);
+    }
+  }
+}
+
+app.get('/api/realtime/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  realtimeClients.add(res);
+  try {
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, revision: expedicaoTimRevision, ts: Date.now() })}\n\n`);
+  } catch (e) {
+    realtimeClients.delete(res);
+    return;
+  }
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch (e) {
+      clearInterval(heartbeat);
+      realtimeClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    realtimeClients.delete(res);
+  });
+});
+
+// Fila/Mutex em memória para serializar operações da Expedição TIM (complementa pg_advisory_xact_lock)
+let expedicaoLockChain = Promise.resolve();
+function withExpedicaoLock(fn) {
+  const next = expedicaoLockChain.then(() => fn(), () => fn());
+  expedicaoLockChain = next.catch(() => {});
+  return next;
+}
+
+// Função auxiliar para padronizar palletId (mesma regra do frontend: P + 9 dígitos)
 function stdPallet(id) {
   if (!id) return '';
-  return String(id).trim().toUpperCase();
+  const str = String(id).trim();
+  const digits = str.replace(/\D/g, '');
+  if (digits) {
+    const num = parseInt(digits, 10);
+    if (!isNaN(num)) {
+      return 'P' + String(num).padStart(9, '0');
+    }
+  }
+  return str.toUpperCase();
+}
+
+function normalizeLotRecord(r) {
+  return {
+    id: r.id,
+    number: Number(r.number) || 1,
+    dest: r.dest || '',
+    obs: r.obs || '',
+    status: r.status || 'aberto',
+    createdAt: r.created_at || r.createdAt || new Date().toLocaleString('pt-BR'),
+    groups: Array.isArray(r.groups) ? r.groups : [],
+    pendingPallets: Array.isArray(r.pending_pallets) ? r.pending_pallets : (Array.isArray(r.pendingPallets) ? r.pendingPallets : []),
+    version: Number(r.version) || 1,
+    expeditionData: r.expedition_data || r.expeditionData || null,
+    importacaoId: r.importacao_id || r.importacaoId || null,
+    importacaoArquivo: r.importacao_arquivo || r.importacaoArquivo || null,
+    updatedAt: r.updated_at || r.updatedAt || new Date().toISOString()
+  };
+}
+
+// Carrega todos os lotes de forma autoritativa (PostgreSQL primário, fallback MinIO / memória)
+async function loadAllExpedicaoLots(clientOrPool = pool) {
+  if (clientOrPool) {
+    try {
+      const lotsRes = await clientOrPool.query(
+        `SELECT id, number, dest, obs, status, created_at, groups, pending_pallets, version, expedition_data, importacao_id, importacao_arquivo, updated_at
+         FROM expedicao_tim_lotes ORDER BY number DESC`
+      );
+      const dbLots = (lotsRes.rows || []).map(normalizeLotRecord);
+      expedicaoTimMemoryStore.lotes = dbLots;
+      return { lots: dbLots, fromDb: true };
+    } catch (err) {
+      console.warn('[Expedição TIM] PostgreSQL indisponível ao carregar lotes (usando MinIO/memória):', err.message);
+    }
+  }
+
+  try {
+    const minioState = await getExpedicaoMinio('state.json');
+    if (minioState && Array.isArray(minioState.lots) && minioState.lots.length > 0) {
+      const mLots = minioState.lots.map(normalizeLotRecord).sort((a, b) => (b.number || 0) - (a.number || 0));
+      expedicaoTimMemoryStore.lotes = mLots;
+      return { lots: mLots, fromDb: false };
+    }
+  } catch (e) {}
+
+  return {
+    lots: (expedicaoTimMemoryStore.lotes || []).map(normalizeLotRecord).sort((a, b) => (b.number || 0) - (a.number || 0)),
+    fromDb: false
+  };
+}
+
+// Salva UM único lote de forma atômica no PostgreSQL + MinIO sem tocar na planilha nem nos outros lotes
+async function saveSingleLotAuthoritative(clientOrPool, lot, usuario = 'ADMIN') {
+  lot.version = (Number(lot.version) || 0) + 1;
+  lot.updatedAt = new Date().toISOString();
+  if (!Array.isArray(lot.groups)) lot.groups = [];
+  if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+
+  if (clientOrPool) {
+    await clientOrPool.query(
+      `INSERT INTO expedicao_tim_lotes (id, number, dest, obs, status, created_at, groups, pending_pallets, version, expedition_data, usuario, importacao_id, importacao_arquivo, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         number = EXCLUDED.number,
+         dest = EXCLUDED.dest,
+         obs = EXCLUDED.obs,
+         status = EXCLUDED.status,
+         created_at = EXCLUDED.created_at,
+         groups = EXCLUDED.groups,
+         pending_pallets = EXCLUDED.pending_pallets,
+         version = COALESCE(expedicao_tim_lotes.version, 1) + 1,
+         expedition_data = EXCLUDED.expedition_data,
+         usuario = EXCLUDED.usuario,
+         importacao_id = COALESCE(EXCLUDED.importacao_id, expedicao_tim_lotes.importacao_id),
+         importacao_arquivo = COALESCE(EXCLUDED.importacao_arquivo, expedicao_tim_lotes.importacao_arquivo),
+         updated_at = NOW()`,
+      [
+        lot.id,
+        lot.number || 1,
+        lot.dest || '',
+        lot.obs || '',
+        lot.status || 'aberto',
+        lot.createdAt || new Date().toLocaleString('pt-BR'),
+        JSON.stringify(lot.groups),
+        JSON.stringify(lot.pendingPallets),
+        lot.version,
+        lot.expeditionData ? JSON.stringify(lot.expeditionData) : null,
+        usuario || 'ADMIN',
+        lot.importacaoId || null,
+        lot.importacaoArquivo || null
+      ]
+    );
+  }
+
+  // Atualizar memória de contingência
+  const idx = (expedicaoTimMemoryStore.lotes || []).findIndex(l => l.id === lot.id);
+  if (idx >= 0) {
+    expedicaoTimMemoryStore.lotes[idx] = lot;
+  } else {
+    expedicaoTimMemoryStore.lotes.unshift(lot);
+  }
+
+  // Gravar arquivo individual do lote no MinIO em background (leve e isolado)
+  saveExpedicaoMinio(`lotes/${lot.id}.json`, lot).catch(e =>
+    console.warn(`[MinIO] Erro ao salvar lote ${lot.id}:`, e.message)
+  );
+
+  return lot;
+}
+
+// Verifica globalmente se um pallet já está em qualquer grupo OU pendente de qualquer lote
+function findPalletInLots(lots, rawPalletId, currentLotId = null) {
+  const stdId = stdPallet(rawPalletId);
+  if (!stdId) return null;
+
+  for (const lot of (lots || [])) {
+    if (!lot) continue;
+    const isCurrentLot = Boolean(currentLotId && lot.id === currentLotId);
+    for (const grp of (lot.groups || [])) {
+      if (!grp || !Array.isArray(grp.palletIds)) continue;
+      if (grp.palletIds.some(id => stdPallet(id) === stdId)) {
+        return {
+          found: true,
+          type: 'group',
+          palletId: stdId,
+          lotId: lot.id,
+          lotNumber: lot.number,
+          lotDest: lot.dest || '',
+          lotStatus: lot.status || 'aberto',
+          groupId: grp.id,
+          groupNumber: grp.number,
+          isCurrentLot
+        };
+      }
+    }
+    for (const pId of (lot.pendingPallets || [])) {
+      if (stdPallet(pId) === stdId) {
+        return {
+          found: true,
+          type: 'pending',
+          palletId: stdId,
+          lotId: lot.id,
+          lotNumber: lot.number,
+          lotDest: lot.dest || '',
+          lotStatus: lot.status || 'aberto',
+          isCurrentLot
+        };
+      }
+    }
+  }
+  return null;
+}
+
+// Resolve dados de um pallet a partir do relatório ativo no banco/memória (fallback se cliente não enviar)
+async function resolvePalletInfoFromServer(clientOrPool, stdId) {
+  let rows = (expedicaoTimMemoryStore.relatorio && Array.isArray(expedicaoTimMemoryStore.relatorio.reportData))
+    ? expedicaoTimMemoryStore.relatorio.reportData
+    : [];
+
+  if (rows.length === 0 && clientOrPool) {
+    try {
+      const repRes = await clientOrPool.query(`SELECT report_data FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`);
+      if (repRes.rows.length > 0 && Array.isArray(repRes.rows[0].report_data)) {
+        rows = repRes.rows[0].report_data;
+      }
+    } catch (e) {}
+  }
+
+  let units = 0;
+  const boxes = new Set();
+  const models = new Set();
+  const dests = new Set();
+  let rawId = stdId;
+
+  for (const r of rows) {
+    if (!r) continue;
+    const p = stdPallet(r.palletId || r.pallet);
+    if (p !== stdId) continue;
+    rawId = r.palletId || r.pallet || stdId;
+    units += 1;
+    const bx = String(r.boxId || r.boxes || '').trim();
+    if (bx) boxes.add(bx);
+    if (r.model) models.add(String(r.model).trim());
+    if (r.dest) dests.add(String(r.dest).trim());
+  }
+
+  if (units === 0) return null;
+  return {
+    palletId: stdId,
+    rawId,
+    totalUnits: units,
+    totalBoxes: boxes.size,
+    model: [...models].join(', ') || '—',
+    dest: [...dests].join(', ') || '—',
+    boxesList: [...boxes]
+  };
+}
+
+// Executa operação atômica sobre os lotes da Expedição TIM com lock no Postgres + mutex local
+async function runExpedicaoTransaction(handler) {
+  return withExpedicaoLock(async () => {
+    let client = null;
+    let inTx = false;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(77889911)');
+      inTx = true;
+    } catch (connErr) {
+      console.warn('[Expedição TIM] Transação rodando em modo contingência (MinIO/memória):', connErr.message);
+      if (client) {
+        try { client.release(); } catch (_) {}
+        client = null;
+      }
+    }
+
+    try {
+      const result = await handler(client);
+      if (client && inTx) {
+        await client.query('COMMIT');
+      }
+      return result;
+    } catch (err) {
+      if (client && inTx) {
+        try { await client.query('ROLLBACK'); } catch (_) {}
+      }
+      throw err;
+    } finally {
+      if (client) {
+        try { client.release(); } catch (_) {}
+      }
+    }
+  });
 }
 
 // Auto-hidratação de lotes históricos usando todas as planilhas registradas no PostgreSQL e MinIO
@@ -4224,21 +4540,10 @@ app.get('/api/expedicao-tim/state', async (req, res) => {
     reportRow = repRes.rows[0] || {};
 
     const lotsRes = await pool.query(
-      `SELECT id, number, dest, obs, status, created_at, groups, expedition_data, importacao_id, importacao_arquivo 
-       FROM expedicao_tim_lotes ORDER BY number ASC`
+      `SELECT id, number, dest, obs, status, created_at, groups, pending_pallets, version, expedition_data, importacao_id, importacao_arquivo, updated_at
+       FROM expedicao_tim_lotes ORDER BY number DESC`
     );
-    lots = (lotsRes.rows || []).map(r => ({
-      id: r.id,
-      number: r.number,
-      dest: r.dest,
-      obs: r.obs,
-      status: r.status,
-      createdAt: r.created_at,
-      groups: r.groups || [],
-      expeditionData: r.expedition_data || null,
-      importacaoId: r.importacao_id || null,
-      importacaoArquivo: r.importacao_arquivo || null
-    }));
+    lots = (lotsRes.rows || []).map(normalizeLotRecord);
 
     const cfgRes = await pool.query(`SELECT key, value FROM expedicao_tim_config`);
     (cfgRes.rows || []).forEach(r => { config[r.key] = r.value; });
@@ -4313,8 +4618,8 @@ app.get('/api/expedicao-tim/state', async (req, res) => {
   const { lots: hydratedLots, palletLookup } = await hydrateLotsFromImports(lots, activeRep, pool);
   lots = hydratedLots;
 
-  // Se banco funcionou mas MinIO estava vazio ou precisa de atualização, salvar snapshot no MinIO
-  if (lots.length > 0) {
+  // Se banco funcionou mas MinIO ainda não tinha state.json, inicializar snapshot no MinIO
+  if (fromDb && (!minioState || !minioState.lots || minioState.lots.length === 0) && lots.length > 0) {
     saveExpedicaoMinio('state.json', {
       reportData: reportRow.report_data || [],
       rawData: reportRow.raw_data || [],
@@ -4328,8 +4633,11 @@ app.get('/api/expedicao-tim/state', async (req, res) => {
     }).catch(e => console.warn('Erro ao sincronizar MinIO state em background:', e.message));
   }
 
+  lots.sort((a, b) => (b.number || 0) - (a.number || 0));
+
   res.json({
     success: true,
+    revision: expedicaoTimRevision,
     reportData: reportRow.report_data || (expedicaoTimMemoryStore.relatorio ? expedicaoTimMemoryStore.relatorio.reportData : []),
     rawData: reportRow.raw_data || (expedicaoTimMemoryStore.relatorio ? expedicaoTimMemoryStore.relatorio.rawData : []),
     rawHeaders: reportRow.raw_headers || (expedicaoTimMemoryStore.relatorio ? expedicaoTimMemoryStore.relatorio.rawHeaders : []),
@@ -4341,6 +4649,485 @@ app.get('/api/expedicao-tim/state', async (req, res) => {
     lastResponsavel: config.last_responsavel || expedicaoTimMemoryStore.config.last_responsavel || '',
     palletLookup: palletLookup || {}
   });
+});
+
+// 1.1 Endpoint ultraleve: retorna APENAS os lotes atuais (sem rebaixar a planilha de vários MB)
+app.get('/api/expedicao-tim/lots', async (req, res) => {
+  try {
+    const { lots } = await loadAllExpedicaoLots(pool);
+    let currentImportId = expedicaoTimMemoryStore.relatorio ? expedicaoTimMemoryStore.relatorio.importacaoId : null;
+    let currentImportFilename = expedicaoTimMemoryStore.relatorio ? expedicaoTimMemoryStore.relatorio.nomeArquivo : null;
+    try {
+      const repMeta = await pool.query(`SELECT importacao_id, nome_arquivo FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`);
+      if (repMeta.rows.length > 0) {
+        currentImportId = repMeta.rows[0].importacao_id || currentImportId;
+        currentImportFilename = repMeta.rows[0].nome_arquivo || currentImportFilename;
+      }
+    } catch (_) {}
+
+    res.json({
+      success: true,
+      revision: expedicaoTimRevision,
+      lots,
+      currentImportId,
+      currentImportFilename
+    });
+  } catch (err) {
+    console.error('Erro ao listar lotes leves:', err);
+    res.status(500).json({ error: 'Erro ao consultar lotes.' });
+  }
+});
+
+// 1.2 Criar novo lote de forma atômica (numeração sequencial gerada pelo servidor)
+app.post('/api/expedicao-tim/lotes', async (req, res) => {
+  try {
+    const { dest, obs, importacaoId, importacaoArquivo, usuario } = req.body || {};
+    if (!dest || !String(dest).trim()) {
+      return res.status(400).json({ error: 'Informe o destino do lote.' });
+    }
+
+    const result = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const maxNum = lots.reduce((max, l) => Math.max(max, Number(l.number) || 0), 0);
+      const newLot = normalizeLotRecord({
+        id: 'LOT-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+        number: maxNum + 1,
+        dest: String(dest).trim(),
+        obs: String(obs || '').trim(),
+        status: 'aberto',
+        createdAt: new Date().toLocaleString('pt-BR'),
+        groups: [],
+        pendingPallets: [],
+        version: 0,
+        importacaoId: importacaoId || null,
+        importacaoArquivo: importacaoArquivo || null
+      });
+
+      await saveSingleLotAuthoritative(client, newLot, usuario || 'ADMIN');
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { lot: newLot, lots: updated.lots };
+    });
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'lot_created', lotId: result.lot.id, usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, lot: result.lot, lots: result.lots });
+  } catch (err) {
+    console.error('Erro ao criar lote atômico:', err);
+    res.status(500).json({ error: 'Erro ao criar novo lote.' });
+  }
+});
+
+// 1.3 Bipar 1 ou mais pallets em um lote de forma 100% ATÔMICA (trava global multi-PC)
+app.post('/api/expedicao-tim/lote/:id/bipar', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { palletIds, palletInfos, usuario } = req.body || {};
+    if (!id) return res.status(400).json({ error: 'ID do lote é obrigatório.' });
+
+    const rawList = Array.isArray(palletIds) ? palletIds : (req.body.palletId ? [req.body.palletId] : []);
+    if (rawList.length === 0) {
+      return res.status(400).json({ error: 'Nenhum código de pallet informado.' });
+    }
+
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) {
+        return { errorStatus: 404, error: 'Lote não encontrado.' };
+      }
+      if (lot.status !== 'aberto') {
+        return { errorStatus: 400, error: 'Este lote já foi finalizado ou expedido.', lots };
+      }
+
+      if (!Array.isArray(lot.groups)) lot.groups = [];
+      if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+
+      const results = [];
+      let changed = false;
+      const batchSeen = new Set();
+
+      for (const rawId of rawList) {
+        const stdId = stdPallet(rawId);
+        if (!stdId) continue;
+
+        if (batchSeen.has(stdId)) {
+          results.push({ palletId: stdId, status: 'duplicate_batch' });
+          continue;
+        }
+        batchSeen.add(stdId);
+
+        // Trava Global Real no servidor (checa TODOS os lotes, grupos e pendentes!)
+        const loc = findPalletInLots(lots, stdId, lot.id);
+        if (loc) {
+          results.push({ palletId: stdId, status: 'duplicate', location: loc });
+          continue;
+        }
+
+        // Resolver resumo do pallet (informado pelo cliente ou buscado no relatório do servidor)
+        let info = (palletInfos && (palletInfos[stdId] || palletInfos[rawId])) || null;
+        if (!info || (!info.totalUnits && !info.totalBoxes)) {
+          const srvInfo = await resolvePalletInfoFromServer(client || pool, stdId);
+          if (srvInfo) info = srvInfo;
+        }
+
+        const totalBoxes = info ? (Number(info.totalBoxes) || 0) : 0;
+        const totalUnits = info ? (Number(info.totalUnits) || 0) : 0;
+        const model = (info && info.model) ? info.model : '—';
+        const dest = (info && info.dest) ? info.dest : '—';
+        const boxesList = (info && Array.isArray(info.boxesList)) ? info.boxesList : [];
+
+        if (info && totalBoxes >= 30) {
+          const group = {
+            id: 'GRP-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+            number: lot.groups.length + 1,
+            palletIds: [stdId],
+            totalUnits,
+            totalBoxes,
+            model,
+            dest,
+            palletDetails: [{
+              palletId: stdId,
+              rawId: (info && info.rawId) || rawId || stdId,
+              model,
+              totalUnits,
+              totalBoxes,
+              dest,
+              boxesList
+            }],
+            createdAt: new Date().toLocaleString('pt-BR'),
+            bipadoPor: usuario || 'ADMIN'
+          };
+          lot.groups.push(group);
+          lot.groups.forEach((g, idx) => { g.number = idx + 1; });
+          changed = true;
+          results.push({
+            palletId: stdId,
+            status: 'added_group',
+            foundInReport: true,
+            totalBoxes,
+            totalUnits,
+            model,
+            groupNumber: group.number
+          });
+        } else {
+          lot.pendingPallets.push(stdId);
+          changed = true;
+          results.push({
+            palletId: stdId,
+            status: 'added_pending',
+            foundInReport: Boolean(info),
+            totalBoxes,
+            totalUnits,
+            model
+          });
+        }
+      }
+
+      if (changed) {
+        await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+      }
+      const updated = await loadAllExpedicaoLots(client || pool);
+      const updatedLot = updated.lots.find(l => l.id === id) || lot;
+      return { lot: updatedLot, lots: updated.lots, results, changed };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error, lots: txResult.lots });
+    }
+
+    if (txResult.changed) {
+      broadcastRealtimeEvent('expedicao-tim', { action: 'bipar', lotId: id, usuario: usuario || 'ADMIN' });
+    }
+
+    res.json({
+      success: true,
+      revision: expedicaoTimRevision,
+      changed: txResult.changed,
+      lot: txResult.lot,
+      lots: txResult.lots,
+      results: txResult.results
+    });
+  } catch (err) {
+    console.error('Erro ao bipar pallet atomicamente:', err);
+    res.status(500).json({ error: 'Erro ao registrar bipagem no servidor.' });
+  }
+});
+
+// 1.4 Gerenciar pallets pendentes de agrupamento no lote (toggle / remove / clear)
+app.post('/api/expedicao-tim/lote/:id/pendentes', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { action, palletId, usuario } = req.body || {};
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+      if (lot.status !== 'aberto') return { errorStatus: 400, error: 'Lote não está aberto.' };
+
+      if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+
+      if (action === 'clear') {
+        lot.pendingPallets = [];
+      } else {
+        const stdId = stdPallet(palletId);
+        if (!stdId) return { errorStatus: 400, error: 'Código de pallet inválido.' };
+        const existsIdx = lot.pendingPallets.findIndex(p => stdPallet(p) === stdId);
+        if (action === 'remove' || (action === 'toggle' && existsIdx >= 0)) {
+          lot.pendingPallets = lot.pendingPallets.filter(p => stdPallet(p) !== stdId);
+        } else if (action === 'add' || (action === 'toggle' && existsIdx < 0)) {
+          const loc = findPalletInLots(lots, stdId, lot.id);
+          if (loc) {
+            return { errorStatus: 409, error: `Pallet ${stdId} já está alocado no Lote #${loc.lotNumber}.`, location: loc, lots };
+          }
+          lot.pendingPallets.push(stdId);
+        }
+      }
+
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { lot: updated.lots.find(l => l.id === id) || lot, lots: updated.lots };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error, location: txResult.location, lots: txResult.lots });
+    }
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'pendentes', lotId: id, usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, lot: txResult.lot, lots: txResult.lots });
+  } catch (err) {
+    console.error('Erro ao atualizar pendentes:', err);
+    res.status(500).json({ error: 'Erro ao atualizar pallets pendentes.' });
+  }
+});
+
+// 1.5 Agrupar pallets pendentes em um Grupo (Pallet Físico) atomicamente
+app.post('/api/expedicao-tim/lote/:id/agrupar', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { palletIds, palletInfos, usuario } = req.body || {};
+
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+      if (lot.status !== 'aberto') return { errorStatus: 400, error: 'Este lote não está aberto.' };
+
+      if (!Array.isArray(lot.groups)) lot.groups = [];
+      if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+
+      const requestedIds = (Array.isArray(palletIds) && palletIds.length > 0 ? palletIds : lot.pendingPallets)
+        .map(stdPallet)
+        .filter(Boolean);
+
+      const uniqueIds = [];
+      const seen = new Set();
+      const skipped = [];
+
+      for (const stdId of requestedIds) {
+        if (seen.has(stdId)) continue;
+        seen.add(stdId);
+
+        const loc = findPalletInLots(lots, stdId, lot.id);
+        if (loc && loc.type === 'group') {
+          skipped.push({ palletId: stdId, location: loc });
+          continue;
+        }
+        if (loc && loc.type === 'pending' && !loc.isCurrentLot) {
+          skipped.push({ palletId: stdId, location: loc });
+          continue;
+        }
+        uniqueIds.push(stdId);
+      }
+
+      if (uniqueIds.length === 0) {
+        // Limpa eventuais pendentes que já estavam alocados em grupos
+        lot.pendingPallets = lot.pendingPallets.filter(p => !seen.has(stdPallet(p)));
+        await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+        const updated = await loadAllExpedicaoLots(client || pool);
+        return { errorStatus: 400, error: 'Nenhum pallet válido restante para agrupar.', skipped, lots: updated.lots };
+      }
+
+      let sumUnits = 0;
+      const allBoxesSet = new Set();
+      let sumBoxesFallback = 0;
+      const modelsSet = new Set();
+      const destsSet = new Set();
+      const groupPalletDetails = [];
+
+      for (const stdId of uniqueIds) {
+        let info = (palletInfos && palletInfos[stdId]) || null;
+        if (!info || (!info.totalUnits && !info.totalBoxes)) {
+          const srvInfo = await resolvePalletInfoFromServer(client || pool, stdId);
+          if (srvInfo) info = srvInfo;
+        }
+        const pUnits = info ? (Number(info.totalUnits) || 0) : 0;
+        const pBoxes = info ? (Number(info.totalBoxes) || 0) : 0;
+        const pModel = (info && info.model) ? info.model : '—';
+        const pDest = (info && info.dest) ? info.dest : '—';
+        const pBoxesList = (info && Array.isArray(info.boxesList)) ? info.boxesList : [];
+
+        sumUnits += pUnits;
+        sumBoxesFallback += pBoxes;
+        pBoxesList.forEach(b => allBoxesSet.add(b));
+        if (pModel && pModel !== '—') pModel.split(',').forEach(m => modelsSet.add(m.trim()));
+        if (pDest && pDest !== '—') pDest.split(',').forEach(d => destsSet.add(d.trim()));
+
+        groupPalletDetails.push({
+          palletId: stdId,
+          rawId: (info && info.rawId) || stdId,
+          model: pModel,
+          totalUnits: pUnits,
+          totalBoxes: pBoxes,
+          dest: pDest,
+          boxesList: pBoxesList
+        });
+      }
+
+      const finalBoxes = allBoxesSet.size > 0 ? allBoxesSet.size : sumBoxesFallback;
+      const group = {
+        id: 'GRP-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        number: lot.groups.length + 1,
+        palletIds: uniqueIds,
+        totalUnits: sumUnits,
+        totalBoxes: finalBoxes,
+        model: [...modelsSet].join(', ') || '—',
+        dest: [...destsSet].join(', ') || lot.dest || '—',
+        palletDetails: groupPalletDetails,
+        createdAt: new Date().toLocaleString('pt-BR'),
+        agrupadoPor: usuario || 'ADMIN'
+      };
+
+      lot.groups.push(group);
+      lot.groups.forEach((g, idx) => { g.number = idx + 1; });
+      const groupedSet = new Set(uniqueIds);
+      lot.pendingPallets = lot.pendingPallets.filter(p => !groupedSet.has(stdPallet(p)));
+
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { group, skipped, lot: updated.lots.find(l => l.id === id) || lot, lots: updated.lots };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error, skipped: txResult.skipped, lots: txResult.lots });
+    }
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'agrupar', lotId: id, usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, group: txResult.group, skipped: txResult.skipped, lot: txResult.lot, lots: txResult.lots });
+  } catch (err) {
+    console.error('Erro ao agrupar pallets:', err);
+    res.status(500).json({ error: 'Erro ao formar grupo no servidor.' });
+  }
+});
+
+// 1.6 Desagrupar um grupo (devolve pallets para pendingPallets do lote)
+app.post('/api/expedicao-tim/lote/:id/desagrupar', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { groupId, usuario } = req.body || {};
+
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+      if (lot.status !== 'aberto') return { errorStatus: 400, error: 'Este lote não está aberto.' };
+
+      const grp = (lot.groups || []).find(g => g.id === groupId);
+      if (!grp) return { errorStatus: 404, error: 'Grupo não encontrado (pode já ter sido desagrupado por outro PC).', lots };
+
+      lot.groups = lot.groups.filter(g => g.id !== groupId);
+      lot.groups.forEach((g, idx) => { g.number = idx + 1; });
+
+      if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+      const pendingSet = new Set(lot.pendingPallets.map(stdPallet));
+      (grp.palletIds || []).forEach(pid => {
+        const s = stdPallet(pid);
+        if (s && !pendingSet.has(s)) {
+          pendingSet.add(s);
+          lot.pendingPallets.push(s);
+        }
+      });
+
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { removedGroupNumber: grp.number, lot: updated.lots.find(l => l.id === id) || lot, lots: updated.lots };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error, lots: txResult.lots });
+    }
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'desagrupar', lotId: id, usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, removedGroupNumber: txResult.removedGroupNumber, lot: txResult.lot, lots: txResult.lots });
+  } catch (err) {
+    console.error('Erro ao desagrupar:', err);
+    res.status(500).json({ error: 'Erro ao desagrupar grupo.' });
+  }
+});
+
+// 1.7 Remover um grupo do lote atomicamente
+app.delete('/api/expedicao-tim/lote/:id/grupo/:groupId', async (req, res) => {
+  try {
+    const { id, groupId } = req.params;
+    const usuario = (req.body && req.body.usuario) || 'ADMIN';
+
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+      if (lot.status !== 'aberto') return { errorStatus: 400, error: 'Este lote não está aberto.' };
+
+      lot.groups = (lot.groups || []).filter(g => g.id !== groupId);
+      lot.groups.forEach((g, idx) => { g.number = idx + 1; });
+
+      await saveSingleLotAuthoritative(client, lot, usuario);
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { lot: updated.lots.find(l => l.id === id) || lot, lots: updated.lots };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error, lots: txResult.lots });
+    }
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'remover_grupo', lotId: id, usuario });
+    res.json({ success: true, revision: expedicaoTimRevision, lot: txResult.lot, lots: txResult.lots });
+  } catch (err) {
+    console.error('Erro ao remover grupo:', err);
+    res.status(500).json({ error: 'Erro ao remover grupo do lote.' });
+  }
+});
+
+// 1.8 Alterar status do lote (finalizar / reabrir) atomicamente
+app.post('/api/expedicao-tim/lote/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status, usuario } = req.body || {};
+    if (!['aberto', 'finalizado'].includes(status)) {
+      return res.status(400).json({ error: 'Status inválido.' });
+    }
+
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+      if (status === 'finalizado' && (!lot.groups || lot.groups.length === 0)) {
+        return { errorStatus: 400, error: 'Adicione ao menos um grupo antes de finalizar o lote.' };
+      }
+
+      lot.status = status;
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { lot: updated.lots.find(l => l.id === id) || lot, lots: updated.lots };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error });
+    }
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'status', lotId: id, status, usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, lot: txResult.lot, lots: txResult.lots });
+  } catch (err) {
+    console.error('Erro ao atualizar status do lote:', err);
+    res.status(500).json({ error: 'Erro ao atualizar status do lote.' });
+  }
 });
 
 // 2. Salvar relatório importado
@@ -4379,9 +5166,11 @@ app.post('/api/expedicao-tim/report', async (req, res) => {
       ]
     );
 
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', importId: importId || null, usuario: usuario || 'ADMIN' });
     res.json({ success: true, message: 'Relatório salvo com sucesso no banco de dados e MinIO!' });
   } catch (err) {
     console.warn('Banco offline ao salvar relatório (salvo no MinIO e contingência):', err.message);
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', importId: importId || null, usuario: usuario || 'ADMIN' });
     res.json({ success: true, message: 'Relatório salvo no MinIO e contingência!', offline: true });
   }
 });
@@ -4563,9 +5352,11 @@ app.post('/api/expedicao-tim/importacoes', async (req, res) => {
       ]
     );
 
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', importId, usuario: usuario || 'ADMIN' });
     res.json({ success: true, message: 'Importação salva no MinIO e PostgreSQL com sucesso!', importId });
   } catch (err) {
     console.warn('PostgreSQL offline ao salvar importação (salvo no MinIO):', err.message);
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', importId, usuario: usuario || 'ADMIN' });
     res.json({ success: true, message: 'Importação salva no MinIO com sucesso!', importId, offline: true });
   }
 });
@@ -4633,6 +5424,7 @@ app.post('/api/expedicao-tim/importacoes/:id/reativar', async (req, res) => {
     console.warn('PostgreSQL offline ao reativar (reativado no MinIO e memória):', pErr.message);
   }
 
+  broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', importId: imp.id });
   res.json({
     success: true,
     message: `Planilha "${nomeArquivo}" reativada com sucesso!`,
@@ -4676,9 +5468,11 @@ app.delete('/api/expedicao-tim/report', async (req, res) => {
   deleteExpedicaoMinio('relatorio-ativo.json').catch(e => console.warn('[MinIO] Erro ao limpar relatorio-ativo:', e.message));
   try {
     await pool.query(`DELETE FROM expedicao_tim_relatorio`);
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated' });
     res.json({ success: true, message: 'Relatório ativo removido com sucesso.' });
   } catch (err) {
     console.error('Error clearing expedicao-tim report:', err);
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated' });
     res.json({ success: true, message: 'Relatório ativo removido do MinIO e memória.', offline: true });
   }
 });
@@ -4756,89 +5550,97 @@ app.post('/api/expedicao-tim/lote', async (req, res) => {
 app.post('/api/expedicao-tim/lote/:id/expedir', async (req, res) => {
   try {
     const { id } = req.params;
-    const { expeditionData, serials, pallets } = req.body;
+    const { expeditionData, serials, pallets, usuario } = req.body || {};
     if (!id) return res.status(400).json({ error: 'ID do lote é obrigatório.' });
 
-    // 1. Atualizar no MinIO
-    let lot = await getExpedicaoMinio(`lotes/${id}.json`);
-    if (!lot) {
-      lot = (expedicaoTimMemoryStore.lotes || []).find(l => l.id === id);
-    }
-    if (lot) {
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+
       lot.status = 'expedido';
       lot.expeditionData = expeditionData || null;
-      lot.updatedAt = new Date().toISOString();
-      await saveExpedicaoMinio(`lotes/${id}.json`, lot);
-    }
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
 
-    // Atualizar memória
-    const memL = (expedicaoTimMemoryStore.lotes || []).find(l => l.id === id);
-    if (memL) {
-      memL.status = 'expedido';
-      memL.expeditionData = expeditionData || null;
-    }
-
-    // 2. Atualizar status do lote para expedido no PostgreSQL
-    try {
-      await pool.query(
-        `UPDATE expedicao_tim_lotes
-         SET status = 'expedido',
-             expedition_data = $1,
-             updated_at = NOW()
-         WHERE id = $2`,
-        [expeditionData ? JSON.stringify(expeditionData) : null, id]
-      );
-    } catch (pgErr) {
-      console.warn('PostgreSQL offline ao atualizar status do lote (salvo no MinIO):', pgErr.message);
-    }
-
-    // 3. Coletar seriais para atualizar em recebimentos
-    let targetSerials = Array.isArray(serials) ? serials.map(s => String(s).trim().toUpperCase()).filter(Boolean) : [];
-
-    // Se seriais não foram enviados no body, tenta buscar do report_data associado aos pallets do lote
-    if (targetSerials.length === 0 && Array.isArray(pallets) && pallets.length > 0) {
-      try {
-        const repRes = await pool.query(`SELECT report_data FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`);
-        if (repRes.rows.length > 0 && Array.isArray(repRes.rows[0].report_data)) {
-          const pSet = new Set(pallets.map(p => String(p).trim().toUpperCase()));
-          repRes.rows[0].report_data.forEach(r => {
-            if (r.palletId && pSet.has(String(r.palletId).trim().toUpperCase()) && r.serial) {
-              targetSerials.push(String(r.serial).trim().toUpperCase());
-            }
-          });
+      if (expeditionData && expeditionData.responsavel) {
+        expedicaoTimMemoryStore.config.last_responsavel = expeditionData.responsavel;
+        if (client) {
+          try {
+            await client.query(
+              `INSERT INTO expedicao_tim_config (key, value, updated_at)
+               VALUES ('last_responsavel', $1, NOW())
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+              [JSON.stringify(expeditionData.responsavel)]
+            );
+          } catch (_) {}
         }
-      } catch (repErr) {}
-    }
-
-    const loteIdent = (expeditionData && expeditionData.loteIdent) ? expeditionData.loteIdent : id;
-    const dataExp = (expeditionData && expeditionData.expedidoEm) ? new Date(expeditionData.expedidoEm) : new Date();
-
-    let updatedCount = 0;
-    if (targetSerials.length > 0) {
-      try {
-        const updRes = await pool.query(
-          `UPDATE recebimentos
-           SET status = 'Expedida',
-               lote_expedicao = $1,
-               data_expedicao = $2
-           WHERE (
-             (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($3))
-             OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($3))
-             OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($3))
-           )
-           AND status != 'Expedida'`,
-          [loteIdent, dataExp, targetSerials]
-        );
-        updatedCount = updRes.rowCount;
-      } catch (recErr) {
-        console.warn('Erro ao atualizar status em recebimentos:', recErr.message);
       }
+
+      // 3. Coletar seriais para atualizar em recebimentos
+      let targetSerials = Array.isArray(serials) ? serials.map(s => String(s).trim().toUpperCase()).filter(Boolean) : [];
+      const lotPallets = (Array.isArray(pallets) && pallets.length > 0)
+        ? pallets
+        : (lot.groups || []).flatMap(g => (g.palletIds || []));
+
+      if (targetSerials.length === 0 && lotPallets.length > 0 && client) {
+        try {
+          const repRes = await client.query(`SELECT report_data FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`);
+          if (repRes.rows.length > 0 && Array.isArray(repRes.rows[0].report_data)) {
+            const pSet = new Set(lotPallets.map(p => stdPallet(p)));
+            repRes.rows[0].report_data.forEach(r => {
+              if (r.palletId && pSet.has(stdPallet(r.palletId)) && r.serial) {
+                targetSerials.push(String(r.serial).trim().toUpperCase());
+              }
+            });
+          }
+        } catch (repErr) {}
+      }
+
+      const loteIdent = (expeditionData && expeditionData.loteIdent) ? expeditionData.loteIdent : id;
+      const dataExp = (expeditionData && expeditionData.expedidoEm) ? new Date(expeditionData.expedidoEm) : new Date();
+
+      let updatedCount = 0;
+      if (targetSerials.length > 0 && client) {
+        try {
+          const updRes = await client.query(
+            `UPDATE recebimentos
+             SET status = 'Expedida',
+                 lote_expedicao = $1,
+                 data_expedicao = $2
+             WHERE (
+               (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($3))
+               OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($3))
+               OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($3))
+             )
+             AND status != 'Expedida'`,
+            [loteIdent, dataExp, targetSerials]
+          );
+          updatedCount = updRes.rowCount;
+        } catch (recErr) {
+          console.warn('Erro ao atualizar status em recebimentos:', recErr.message);
+        }
+      }
+
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return {
+        lot: updated.lots.find(l => l.id === id) || lot,
+        lots: updated.lots,
+        updatedCount
+      };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error });
     }
 
+    broadcastRealtimeEvent('expedicao-tim', { action: 'expedir', lotId: id, usuario: usuario || 'ADMIN' });
     res.json({
       success: true,
-      message: `Lote expedido com sucesso no MinIO e banco! ${updatedCount} unidades atualizadas para status 'Expedida'.`,
-      updatedUnits: updatedCount
+      revision: expedicaoTimRevision,
+      message: `Lote expedido com sucesso no MinIO e banco! ${txResult.updatedCount} unidades atualizadas para status 'Expedida'.`,
+      updatedUnits: txResult.updatedCount,
+      lot: txResult.lot,
+      lots: txResult.lots
     });
   } catch (err) {
     console.error('Erro ao expedir lote na Expedição TIM:', err);
@@ -4850,74 +5652,70 @@ app.post('/api/expedicao-tim/lote/:id/expedir', async (req, res) => {
 app.post('/api/expedicao-tim/lote/:id/estornar', async (req, res) => {
   try {
     const { id } = req.params;
-    const { loteIdent, serials } = req.body;
+    const { loteIdent, serials, usuario } = req.body || {};
     if (!id) return res.status(400).json({ error: 'ID do lote é obrigatório.' });
 
-    // 1. Atualizar no MinIO
-    let lot = await getExpedicaoMinio(`lotes/${id}.json`);
-    if (!lot) {
-      lot = (expedicaoTimMemoryStore.lotes || []).find(l => l.id === id);
-    }
-    if (lot) {
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const { lots } = await loadAllExpedicaoLots(client || pool);
+      const lot = lots.find(l => l.id === id);
+      if (!lot) return { errorStatus: 404, error: 'Lote não encontrado.' };
+
       lot.status = 'finalizado';
-      lot.updatedAt = new Date().toISOString();
-      await saveExpedicaoMinio(`lotes/${id}.json`, lot);
-    }
+      await saveSingleLotAuthoritative(client, lot, usuario || 'ADMIN');
 
-    const memL = (expedicaoTimMemoryStore.lotes || []).find(l => l.id === id);
-    if (memL) {
-      memL.status = 'finalizado';
-    }
+      const targetIdent = loteIdent || (lot.expeditionData && lot.expeditionData.loteIdent) || id;
+      let targetSerials = Array.isArray(serials) ? serials.map(s => String(s).trim().toUpperCase()).filter(Boolean) : [];
 
-    // 2. Atualizar status do lote de volta para finalizado no PostgreSQL
-    try {
-      await pool.query(
-        `UPDATE expedicao_tim_lotes
-         SET status = 'finalizado',
-             updated_at = NOW()
-         WHERE id = $1`,
-        [id]
-      );
-    } catch (pgErr) {
-      console.warn('PostgreSQL offline ao estornar lote (estornado no MinIO):', pgErr.message);
-    }
-
-    // 3. Reverter status das unidades em recebimentos de 'Expedida' de volta para 'Recebida'
-    const targetIdent = loteIdent || id;
-    let targetSerials = Array.isArray(serials) ? serials.map(s => String(s).trim().toUpperCase()).filter(Boolean) : [];
-
-    let revertedCount = 0;
-    try {
-      let updRes;
-      if (targetSerials.length > 0) {
-        updRes = await pool.query(
-          `UPDATE recebimentos
-           SET status = 'Recebida',
-               lote_expedicao = NULL,
-               data_expedicao = NULL
-           WHERE (lote_expedicao = $1 OR UPPER(TRIM(serial_number)) = ANY($2))
-             AND status = 'Expedida'`,
-          [targetIdent, targetSerials]
-        );
-      } else {
-        updRes = await pool.query(
-          `UPDATE recebimentos
-           SET status = 'Recebida',
-               lote_expedicao = NULL,
-               data_expedicao = NULL
-           WHERE lote_expedicao = $1 AND status = 'Expedida'`,
-          [targetIdent]
-        );
+      let revertedCount = 0;
+      if (client) {
+        try {
+          let updRes;
+          if (targetSerials.length > 0) {
+            updRes = await client.query(
+              `UPDATE recebimentos
+               SET status = 'Recebida',
+                   lote_expedicao = NULL,
+                   data_expedicao = NULL
+               WHERE (lote_expedicao = $1 OR UPPER(TRIM(serial_number)) = ANY($2))
+                 AND status = 'Expedida'`,
+              [targetIdent, targetSerials]
+            );
+          } else {
+            updRes = await client.query(
+              `UPDATE recebimentos
+               SET status = 'Recebida',
+                   lote_expedicao = NULL,
+                   data_expedicao = NULL
+               WHERE lote_expedicao = $1 AND status = 'Expedida'`,
+              [targetIdent]
+            );
+          }
+          revertedCount = updRes.rowCount;
+        } catch (recErr) {
+          console.warn('Erro ao reverter status em recebimentos:', recErr.message);
+        }
       }
-      revertedCount = updRes.rowCount;
-    } catch (recErr) {
-      console.warn('Erro ao reverter status em recebimentos:', recErr.message);
+
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return {
+        lot: updated.lots.find(l => l.id === id) || lot,
+        lots: updated.lots,
+        revertedCount
+      };
+    });
+
+    if (txResult.errorStatus) {
+      return res.status(txResult.errorStatus).json({ success: false, error: txResult.error });
     }
 
+    broadcastRealtimeEvent('expedicao-tim', { action: 'estornar', lotId: id, usuario: usuario || 'ADMIN' });
     res.json({
       success: true,
-      message: `Expedição do lote estornada no MinIO e banco! ${revertedCount} unidades retornadas para status 'Recebida'.`,
-      revertedUnits: revertedCount
+      revision: expedicaoTimRevision,
+      message: `Expedição do lote estornada no MinIO e banco! ${txResult.revertedCount} unidades retornadas para status 'Recebida'.`,
+      revertedUnits: txResult.revertedCount,
+      lot: txResult.lot,
+      lots: txResult.lots
     });
   } catch (err) {
     console.error('Erro ao estornar expedição do lote:', err);
@@ -4929,32 +5727,45 @@ app.post('/api/expedicao-tim/lote/:id/estornar', async (req, res) => {
 app.delete('/api/expedicao-tim/lote/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const memIdx = (expedicaoTimMemoryStore.lotes || []).findIndex(l => l.id === id);
-    if (memIdx >= 0) expedicaoTimMemoryStore.lotes.splice(memIdx, 1);
+    const txResult = await runExpedicaoTransaction(async (client) => {
+      const memIdx = (expedicaoTimMemoryStore.lotes || []).findIndex(l => l.id === id);
+      if (memIdx >= 0) expedicaoTimMemoryStore.lotes.splice(memIdx, 1);
 
-    // Excluir do MinIO
-    deleteExpedicaoMinio(`lotes/${id}.json`).catch(e => console.warn('[MinIO] Erro ao excluir lote:', e.message));
+      deleteExpedicaoMinio(`lotes/${id}.json`).catch(e => console.warn('[MinIO] Erro ao excluir lote:', e.message));
+      if (client) {
+        await client.query(`DELETE FROM expedicao_tim_lotes WHERE id = $1`, [id]);
+      }
+      const updated = await loadAllExpedicaoLots(client || pool);
+      return { lots: updated.lots };
+    });
 
-    // Excluir do PostgreSQL
-    try {
-      await pool.query(`DELETE FROM expedicao_tim_lotes WHERE id = $1`, [id]);
-    } catch (pgErr) {
-      console.warn('PostgreSQL offline ao excluir lote (excluído do MinIO):', pgErr.message);
-    }
-
-    res.json({ success: true, message: 'Lote excluído com sucesso do MinIO e banco de dados.' });
+    broadcastRealtimeEvent('expedicao-tim', { action: 'lot_deleted', lotId: id });
+    res.json({ success: true, revision: expedicaoTimRevision, lots: txResult.lots, message: 'Lote excluído com sucesso do MinIO e banco de dados.' });
   } catch (err) {
     console.error('Error deleting expedicao-tim lote:', err);
     res.status(500).json({ error: 'Erro ao excluir lote.' });
   }
 });
 
-// 6. Sincronização completa (sync-all no MinIO + PostgreSQL)
+// 6. Sincronização completa (SEGURA: só substitui lotes se forceReplace === true em restauração de backup)
 app.post('/api/expedicao-tim/sync-all', async (req, res) => {
-  const { reportData, rawData, rawHeaders, columnMap, lots, lastResponsavel, usuario, currentImportId, currentImportFilename } = req.body;
+  const { reportData, rawData, rawHeaders, columnMap, lots, lastResponsavel, usuario, currentImportId, currentImportFilename, forceReplace } = req.body || {};
 
-  // Atualizar memória de contingência
-  if (Array.isArray(lots)) expedicaoTimMemoryStore.lotes = lots;
+  // Proteção crítica multi-PC: impede que abas antigas em cache sobrescrevam lotes de outros PCs!
+  if (!forceReplace) {
+    console.warn(`[sync-all] Ignorando sobrescrita completa sem forceReplace (usuário: ${usuario || 'ADMIN'}) para proteger dados multi-PC.`);
+    const { lots: currentLots } = await loadAllExpedicaoLots(pool);
+    return res.json({
+      success: true,
+      protected: true,
+      revision: expedicaoTimRevision,
+      lots: currentLots,
+      message: 'Estado protegido contra sobrescrita de aba desatualizada. Use as rotas atômicas.'
+    });
+  }
+
+  // Restauração explícita de backup (forceReplace === true)
+  if (Array.isArray(lots)) expedicaoTimMemoryStore.lotes = lots.map(normalizeLotRecord);
   if (reportData !== undefined) {
     expedicaoTimMemoryStore.relatorio = {
       reportData: reportData || [],
@@ -4967,7 +5778,6 @@ app.post('/api/expedicao-tim/sync-all', async (req, res) => {
   }
   if (lastResponsavel) expedicaoTimMemoryStore.config.last_responsavel = lastResponsavel;
 
-  // 1. Gravar snapshot completo no MinIO (state.json e lotes individuais)
   saveExpedicaoMinio('state.json', {
     reportData: reportData || [],
     rawData: rawData || [],
@@ -4988,128 +5798,57 @@ app.post('/api/expedicao-tim/sync-all', async (req, res) => {
     });
   }
 
-  // 2. Gravar no PostgreSQL
-  let client;
   try {
-    client = await pool.connect();
-  } catch (connErr) {
-    console.warn('PostgreSQL offline no sync-all (dados preservados com segurança no MinIO):', connErr.message);
-    return res.json({ success: true, message: 'Dados salvos no MinIO com segurança!', offline: true });
-  }
+    await runExpedicaoTransaction(async (client) => {
+      if (!client) return;
 
-  try {
-    await client.query('BEGIN');
-
-    if (reportData !== undefined) {
-      await client.query(`DELETE FROM expedicao_tim_relatorio`);
-      await client.query(
-        `INSERT INTO expedicao_tim_relatorio (report_data, raw_data, raw_headers, column_map, total_linhas, usuario, importacao_id, nome_arquivo, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
-        [
-          JSON.stringify(reportData || []),
-          JSON.stringify(rawData || []),
-          JSON.stringify(rawHeaders || []),
-          JSON.stringify(columnMap || {}),
-          Array.isArray(reportData) ? reportData.length : 0,
-          usuario || 'ADMIN',
-          currentImportId || null,
-          currentImportFilename || null
-        ]
-      );
-    }
-
-    if (Array.isArray(lots)) {
-      const lotIds = lots.map(l => l.id).filter(Boolean);
-      if (lotIds.length > 0) {
-        await client.query(`DELETE FROM expedicao_tim_lotes WHERE NOT (id = ANY($1))`, [lotIds]);
-      } else {
-        await client.query(`DELETE FROM expedicao_tim_lotes`);
-      }
-
-      for (const l of lots) {
-        if (!l.id) continue;
+      if (reportData !== undefined) {
+        await client.query(`DELETE FROM expedicao_tim_relatorio`);
         await client.query(
-          `INSERT INTO expedicao_tim_lotes (id, number, dest, obs, status, created_at, groups, expedition_data, usuario, importacao_id, importacao_arquivo, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
-           ON CONFLICT (id) DO UPDATE SET
-             number = EXCLUDED.number,
-             dest = EXCLUDED.dest,
-             obs = EXCLUDED.obs,
-             status = EXCLUDED.status,
-             created_at = EXCLUDED.created_at,
-             groups = EXCLUDED.groups,
-             expedition_data = EXCLUDED.expedition_data,
-             usuario = EXCLUDED.usuario,
-             importacao_id = COALESCE(EXCLUDED.importacao_id, expedicao_tim_lotes.importacao_id),
-             importacao_arquivo = COALESCE(EXCLUDED.importacao_arquivo, expedicao_tim_lotes.importacao_arquivo),
-             updated_at = NOW()`,
+          `INSERT INTO expedicao_tim_relatorio (report_data, raw_data, raw_headers, column_map, total_linhas, usuario, importacao_id, nome_arquivo, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
           [
-            l.id,
-            l.number || 1,
-            l.dest || '',
-            l.obs || '',
-            l.status || 'aberto',
-            l.createdAt || new Date().toLocaleString('pt-BR'),
-            JSON.stringify(l.groups || []),
-            l.expeditionData ? JSON.stringify(l.expeditionData) : null,
+            JSON.stringify(reportData || []),
+            JSON.stringify(rawData || []),
+            JSON.stringify(rawHeaders || []),
+            JSON.stringify(columnMap || {}),
+            Array.isArray(reportData) ? reportData.length : 0,
             usuario || 'ADMIN',
-            l.importacaoId || null,
-            l.importacaoArquivo || null
+            currentImportId || null,
+            currentImportFilename || null
           ]
         );
       }
-    }
 
-    if (lastResponsavel) {
-      await client.query(
-        `INSERT INTO expedicao_tim_config (key, value, updated_at)
-         VALUES ('last_responsavel', $1, NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [JSON.stringify(lastResponsavel)]
-      );
-    }
+      if (Array.isArray(lots)) {
+        const lotIds = lots.map(l => l.id).filter(Boolean);
+        if (lotIds.length > 0) {
+          await client.query(`DELETE FROM expedicao_tim_lotes WHERE NOT (id = ANY($1))`, [lotIds]);
+        } else {
+          await client.query(`DELETE FROM expedicao_tim_lotes`);
+        }
 
-    // Sincroniza status 'Expedida' em recebimentos para todos os lotes marcados como 'expedido'
-    if (Array.isArray(lots) && Array.isArray(reportData) && reportData.length > 0) {
-      const expedidoLots = lots.filter(l => l && l.status === 'expedido');
-      if (expedidoLots.length > 0) {
-        for (const expLot of expedidoLots) {
-          const expPallets = new Set((expLot.groups || []).flatMap(g => (g.palletIds || []).map(p => String(p).trim().toUpperCase())));
-          const expSerials = [];
-          reportData.forEach(r => {
-            if (r.palletId && expPallets.has(String(r.palletId).trim().toUpperCase()) && r.serial) {
-              expSerials.push(String(r.serial).trim().toUpperCase());
-            }
-          });
-          if (expSerials.length > 0) {
-            const loteIdent = (expLot.expeditionData && expLot.expeditionData.loteIdent) ? expLot.expeditionData.loteIdent : (expLot.number ? `Lote #${expLot.number}` : expLot.id);
-            const dataExp = (expLot.expeditionData && expLot.expeditionData.expedidoEm) ? new Date(expLot.expeditionData.expedidoEm) : new Date();
-            await client.query(
-              `UPDATE recebimentos
-               SET status = 'Expedida',
-                   lote_expedicao = COALESCE(lote_expedicao, $1),
-                   data_expedicao = COALESCE(data_expedicao, $2)
-               WHERE (
-                 (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($3))
-                 OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($3))
-                 OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($3))
-               )
-               AND status != 'Expedida'`,
-              [loteIdent, dataExp, expSerials]
-            );
-          }
+        for (const l of lots) {
+          if (!l.id) continue;
+          await saveSingleLotAuthoritative(client, normalizeLotRecord(l), usuario || 'ADMIN');
         }
       }
-    }
 
-    await client.query('COMMIT');
-    res.json({ success: true, message: 'Dados da Expedição TIM sincronizados com sucesso no MinIO e banco de dados!' });
+      if (lastResponsavel) {
+        await client.query(
+          `INSERT INTO expedicao_tim_config (key, value, updated_at)
+           VALUES ('last_responsavel', $1, NOW())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+          [JSON.stringify(lastResponsavel)]
+        );
+      }
+    });
+
+    broadcastRealtimeEvent('expedicao-tim', { action: 'report_updated', usuario: usuario || 'ADMIN' });
+    res.json({ success: true, revision: expedicaoTimRevision, message: 'Backup restaurado com sucesso no MinIO e banco de dados!' });
   } catch (err) {
-    await client.query('ROLLBACK');
     console.error('Error syncing all expedicao-tim data in Postgres:', err);
-    res.status(500).json({ error: 'Erro ao sincronizar dados no banco de dados.' });
-  } finally {
-    client.release();
+    res.status(500).json({ error: 'Erro ao restaurar backup no banco de dados.' });
   }
 });
 

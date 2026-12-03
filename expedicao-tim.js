@@ -409,18 +409,26 @@ function sanitizeLots() {
 
     lot.groups = lot.groups.filter(g => Array.isArray(g.palletIds) && g.palletIds.length > 0);
     lot.groups.forEach((g, idx) => { g.number = idx + 1; });
+
+    // Saneia também os pallets pendentes do próprio lote (remove duplicados ou já agrupados)
+    if (!Array.isArray(lot.pendingPallets)) lot.pendingPallets = [];
+    const cleanLotPending = [];
+    const seenLotPending = new Set();
+    lot.pendingPallets.forEach(rawId => {
+      const stdId = standardizePalletId(rawId);
+      if (!stdId || seenLotPending.has(stdId) || globalSeenPallets.has(stdId)) return;
+      seenLotPending.add(stdId);
+      cleanLotPending.push(stdId);
+    });
+    lot.pendingPallets = cleanLotPending;
   });
 
-  if (Array.isArray(STATE.selectedForGroup)) {
-    const cleanPending = [];
-    const seenPending = new Set();
-    STATE.selectedForGroup.forEach(rawId => {
-      const stdId = standardizePalletId(rawId);
-      if (!stdId || seenPending.has(stdId) || globalSeenPallets.has(stdId)) return;
-      seenPending.add(stdId);
-      cleanPending.push(stdId);
-    });
-    STATE.selectedForGroup = cleanPending;
+  // Sincroniza STATE.selectedForGroup com os pendentes do lote ativo no servidor
+  const activeLot = STATE.currentLotId ? STATE.lots.find(l => l.id === STATE.currentLotId) : null;
+  if (activeLot) {
+    STATE.selectedForGroup = Array.isArray(activeLot.pendingPallets) ? [...activeLot.pendingPallets] : [];
+  } else {
+    STATE.selectedForGroup = [];
   }
 
   if (foundAnyDuplicate) {
@@ -428,42 +436,19 @@ function sanitizeLots() {
   }
 }
 
-let syncServerTimer = null;
+let lastServerRevision = 0;
+let sseConnected = false;
+let realtimeRefreshTimer = null;
+let isRefreshingLots = false;
 
-async function syncStateWithServer(payload) {
-  if (syncServerTimer) clearTimeout(syncServerTimer);
-  syncServerTimer = setTimeout(async () => {
-    try {
-      const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : 'ADMIN';
-      const bodyPayload = payload || {
-        reportData: STATE.reportData || [],
-        rawData: STATE.rawData || [],
-        rawHeaders: STATE.rawHeaders || [],
-        columnMap: STATE.columnMap || {},
-        lots: STATE.lots || [],
-        currentImportId: STATE.currentImportId || null,
-        currentImportFilename: STATE.currentImportFilename || null,
-        lastResponsavel: localStorage.getItem('last_exp_responsavel') || '',
-        usuario: user
-      };
-
-      const res = await fetch('/api/expedicao-tim/sync-all', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bodyPayload)
-      });
-      if (res.ok) {
-        updateSaveIndicator('server');
-      } else {
-        updateSaveIndicator('local');
-      }
-    } catch(err) {
-      console.warn('PostgreSQL sync offline (salvo localmente no navegador):', err);
-      updateSaveIndicator('local');
-    }
-  }, 350);
+function getCurrentOperatorName() {
+  if (typeof currentUser !== 'undefined' && currentUser && currentUser.username) {
+    return currentUser.username;
+  }
+  return localStorage.getItem('usuario') || 'ADMIN';
 }
 
+// Salva APENAS no cache local do navegador (NUNCA sobrescreve lotes de outros PCs no servidor)
 function saveState() {
   try {
     localStorage.setItem('exp_lots', JSON.stringify(STATE.lots || []));
@@ -508,21 +493,198 @@ function saveState() {
       lotes: h.lotes || []
     })),
     lastResponsavel: localStorage.getItem('last_exp_responsavel') || '',
-    usuario: (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : 'ADMIN'
+    usuario: getCurrentOperatorName()
   };
   idbSaveState(fullPayload);
 
-  // Sincronizar com o banco PostgreSQL no servidor
-  syncStateWithServer(fullPayload);
-
   buildPalletIndex();
   updateStorageBar();
-  updateSaveIndicator('saving');
+}
+
+// Envia APENAS a planilha ativa (usado no Remap, sem tocar nos lotes)
+async function syncReportWithServer() {
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch('/api/expedicao-tim/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        reportData: STATE.reportData || [],
+        rawData: STATE.rawData || [],
+        rawHeaders: STATE.rawHeaders || [],
+        columnMap: STATE.columnMap || {},
+        importId: STATE.currentImportId || null,
+        nomeArquivo: STATE.currentImportFilename || null,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    updateSaveIndicator(res.ok ? 'server' : 'local');
+  } catch (err) {
+    console.warn('Erro ao enviar relatório ao servidor:', err);
+    updateSaveIndicator('local');
+  }
+}
+
+// Restauração explícita de backup completo (única rota que envia forceReplace: true)
+async function restoreBackupToServer() {
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch('/api/expedicao-tim/sync-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        reportData: STATE.reportData || [],
+        rawData: STATE.rawData || [],
+        rawHeaders: STATE.rawHeaders || [],
+        columnMap: STATE.columnMap || {},
+        lots: STATE.lots || [],
+        currentImportId: STATE.currentImportId || null,
+        currentImportFilename: STATE.currentImportFilename || null,
+        lastResponsavel: localStorage.getItem('last_exp_responsavel') || '',
+        usuario: getCurrentOperatorName(),
+        forceReplace: true
+      })
+    });
+    updateSaveIndicator(res.ok ? 'server' : 'local');
+    return res.ok;
+  } catch (err) {
+    console.warn('Erro ao restaurar backup no servidor:', err);
+    updateSaveIndicator('local');
+    return false;
+  }
+}
+
+// Aplica lista autoritativa de lotes vinda do servidor e atualiza a tela ativa sem interromper digitação
+function applyServerLots(lots, revision) {
+  if (!Array.isArray(lots)) return;
+  if (revision && revision > lastServerRevision) {
+    lastServerRevision = revision;
+  }
+
+  const scanInput = document.getElementById('scan-input');
+  const hadScanFocus = Boolean(scanInput && document.activeElement === scanInput);
+  const scanVal = scanInput ? scanInput.value : '';
+
+  STATE.lots = lots;
+  sanitizeLots();
+  saveState();
+  updateSaveIndicator('server');
+
+  renderDashboard();
+  const activePage = document.querySelector('#expedicao-tim .page.active');
+  if (activePage) {
+    if (activePage.id === 'page-lots') renderLotsList();
+    else if (activePage.id === 'page-report') renderReportTable();
+    else if (activePage.id === 'page-lot-detail' && STATE.currentLotId) renderLotDetail();
+    else if (activePage.id === 'page-import-history') renderImportHistory();
+  }
+
+  if (hadScanFocus) {
+    const newScanInput = document.getElementById('scan-input');
+    if (newScanInput) {
+      if (scanVal && !newScanInput.value) newScanInput.value = scanVal;
+      newScanInput.focus();
+    }
+  }
+}
+
+// Consulta ultraleve (~15 KB) apenas dos lotes atuais para sincronizar múltiplos PCs
+async function refreshLotsFromServer(silent = true) {
+  if (isRefreshingLots) return;
+  isRefreshingLots = true;
+  try {
+    const res = await fetch('/api/expedicao-tim/lots', { cache: 'no-store' });
+    if (!res.ok) {
+      if (!silent) updateSaveIndicator('local');
+      return;
+    }
+    const data = await res.json();
+    if (!data || !data.success) return;
+
+    // Se outro PC importou/reativou uma planilha diferente, puxa o estado completo com a planilha nova
+    if (data.currentImportId && data.currentImportId !== STATE.currentImportId) {
+      await loadStateFromServer();
+      return;
+    }
+
+    if (Array.isArray(data.lots)) {
+      applyServerLots(data.lots, data.revision);
+    }
+  } catch (err) {
+    if (!silent) {
+      console.warn('Falha ao atualizar lotes do servidor:', err);
+      updateSaveIndicator('local');
+    }
+  } finally {
+    isRefreshingLots = false;
+  }
+}
+
+// Conexão em tempo real compartilhada (SSE) + polling de segurança a cada 5s quando a aba está visível
+function initRealtimeSync() {
+  if (typeof EventSource !== 'undefined') {
+    if (!window.__PRE_ALERTA_SSE_LISTENERS) {
+      window.__PRE_ALERTA_SSE_LISTENERS = new Set();
+    }
+
+    const onRealtimeMessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (data.channel === 'expedicao-tim') {
+          if (realtimeRefreshTimer) clearTimeout(realtimeRefreshTimer);
+          realtimeRefreshTimer = setTimeout(() => {
+            if (data.action === 'report_updated') {
+              loadStateFromServer();
+            } else {
+              refreshLotsFromServer(true);
+            }
+          }, 120);
+        }
+      } catch (_) {}
+    };
+
+    window.__PRE_ALERTA_SSE_LISTENERS.add(onRealtimeMessage);
+
+    if (!window.__PRE_ALERTA_SSE) {
+      const connectSSE = () => {
+        try {
+          const es = new EventSource('/api/realtime/events');
+          window.__PRE_ALERTA_SSE = es;
+          es.addEventListener('connected', () => {
+            sseConnected = true;
+            updateSaveIndicator('server');
+          });
+          es.addEventListener('update', (evt) => {
+            sseConnected = true;
+            window.__PRE_ALERTA_SSE_LISTENERS.forEach(fn => {
+              try { fn(evt); } catch (_) {}
+            });
+          });
+          es.onerror = () => {
+            sseConnected = false;
+            updateSaveIndicator('server');
+          };
+        } catch (e) {
+          console.warn('[SSE] Indisponível, usando polling de contingência:', e);
+        }
+      };
+      connectSSE();
+    }
+  }
+
+  // Contingência: a cada 5s enquanto a aba Expedição TIM estiver aberta e visível, garante sincronia mesmo atrás de proxies
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    const timSection = document.getElementById('expedicao-tim');
+    if (!timSection || !timSection.classList.contains('active')) return;
+    if (scanQueueRunning) return;
+    refreshLotsFromServer(true);
+  }, 5000);
 }
 
 async function loadStateFromServer() {
   try {
-    const res = await fetch('/api/expedicao-tim/state');
+    const res = await fetch('/api/expedicao-tim/state', { cache: 'no-store' });
     if (!res.ok) {
       updateSaveIndicator('local');
       return;
@@ -533,32 +695,27 @@ async function loadStateFromServer() {
       return;
     }
 
-    let hasServerData = false;
+    if (data.revision) lastServerRevision = data.revision;
 
-    if (data.currentImportId) STATE.currentImportId = data.currentImportId;
-    if (data.currentImportFilename) STATE.currentImportFilename = data.currentImportFilename;
+    if (data.currentImportId !== undefined) STATE.currentImportId = data.currentImportId;
+    if (data.currentImportFilename !== undefined) STATE.currentImportFilename = data.currentImportFilename || '';
 
     if (Array.isArray(data.importacoes)) {
       STATE.importHistory = data.importacoes;
     }
 
-    if (Array.isArray(data.reportData) && data.reportData.length > 0) {
+    if (Array.isArray(data.reportData)) {
       STATE.reportData = data.reportData;
       STATE.rawData = data.rawData || [];
       STATE.rawHeaders = data.rawHeaders || [];
-      hasServerData = true;
     }
 
-    if (data.columnMap && Object.keys(data.columnMap).length > 0) {
+    if (data.columnMap && typeof data.columnMap === 'object') {
       STATE.columnMap = data.columnMap;
-      hasServerData = true;
     }
 
     if (Array.isArray(data.lots)) {
-      if (data.lots.length > 0 || (STATE.lots && STATE.lots.length === 0)) {
-        STATE.lots = data.lots;
-        hasServerData = true;
-      }
+      STATE.lots = data.lots;
     }
 
     if (data.lastResponsavel) {
@@ -568,31 +725,19 @@ async function loadStateFromServer() {
     if (data.palletLookup && typeof data.palletLookup === 'object') {
       if (!STATE.palletArchive) STATE.palletArchive = {};
       Object.assign(STATE.palletArchive, data.palletLookup);
-      hasServerData = true;
     }
 
-    if (hasServerData) {
-      sanitizeLots();
-      buildPalletIndex();
-      renderDashboard();
-      updateStorageBar();
-      updateSaveIndicator('server');
+    sanitizeLots();
+    saveState();
+    renderDashboard();
+    updateSaveIndicator('server');
 
-      const activePage = document.querySelector('#expedicao-tim .page.active');
-      if (activePage) {
-        if (activePage.id === 'page-lots') renderLotsList();
-        else if (activePage.id === 'page-report') renderReportTable();
-        else if (activePage.id === 'page-lot-detail' && STATE.currentLotId) renderLotDetail();
-        else if (activePage.id === 'page-import-history') renderImportHistory();
-      }
-    } else {
-      // Se o banco central estiver vazio mas tivermos dados locais, migra automaticamente para o PostgreSQL
-      if ((STATE.lots && STATE.lots.length > 0) || (STATE.reportData && STATE.reportData.length > 0)) {
-        console.info('Migrando dados locais para o banco central PostgreSQL...');
-        syncStateWithServer();
-      } else {
-        updateSaveIndicator('server');
-      }
+    const activePage = document.querySelector('#expedicao-tim .page.active');
+    if (activePage) {
+      if (activePage.id === 'page-lots') renderLotsList();
+      else if (activePage.id === 'page-report') renderReportTable();
+      else if (activePage.id === 'page-lot-detail' && STATE.currentLotId) renderLotDetail();
+      else if (activePage.id === 'page-import-history') renderImportHistory();
     }
   } catch(err) {
     console.warn('Banco central indisponível no momento. Usando dados locais salvos:', err);
@@ -708,23 +853,24 @@ function updateSaveIndicator(mode) {
   const badge = document.getElementById('topbar-badge');
   if (badge) {
     const now = new Date();
-    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     if (mode === 'server') {
-      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10b981;margin-right:4px;"></span> Banco PostgreSQL (${timeStr})`;
-      badge.title = 'Todas as informações estão sincronizadas e salvas no banco de dados central PostgreSQL!';
+      const rtLabel = sseConnected ? 'Tempo Real' : 'Sincronizado';
+      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10b981;margin-right:4px;"></span> ${rtLabel} (${timeStr})`;
+      badge.title = 'Sincronizado em tempo real entre todos os PCs via PostgreSQL + MinIO!';
       badge.style.borderColor = 'rgba(16,185,129,0.4)';
       badge.style.color = '#6ee7b7';
     } else if (mode === 'saving') {
       badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#3b82f6;margin-right:4px;"></span> Salvando...`;
-      badge.title = 'Salvando no banco de dados...';
+      badge.title = 'Gravando operação no servidor central...';
     } else if (mode === 'local') {
-      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#f59e0b;margin-right:4px;"></span> Salvo Local (${timeStr})`;
-      badge.title = 'Salvo no navegador local (offline). Sincronizará com o banco assim que a conexão restabelecer.';
+      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#f59e0b;margin-right:4px;"></span> Offline (${timeStr})`;
+      badge.title = 'Sem conexão com o servidor central no momento.';
       badge.style.borderColor = 'rgba(245,158,11,0.4)';
       badge.style.color = '#fcd34d';
     } else {
-      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10b981;margin-right:4px;"></span> Salvo (${timeStr})`;
-      badge.title = 'Salvo no banco de dados central e navegador.';
+      badge.innerHTML = `<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#10b981;margin-right:4px;"></span> Sincronizado (${timeStr})`;
+      badge.title = 'Sincronizado com o servidor central.';
     }
   }
 }
@@ -798,6 +944,7 @@ function importDataBackup(event) {
       sanitizeLots();
       buildPalletIndex();
       saveState();
+      await restoreBackupToServer();
 
       renderDashboard();
       renderLotsList();
@@ -844,10 +991,10 @@ function showPage(page) {
   if (tEl) tEl.textContent = title;
   if (sEl) sEl.textContent = sub;
 
-  if (page === 'dashboard')        renderDashboard();
+  if (page === 'dashboard')        { renderDashboard(); refreshLotsFromServer(true); }
   if (page === 'report')           renderReportTable();
-  if (page === 'lots')             renderLotsList();
-  if (page === 'lot-detail')       renderLotDetail();
+  if (page === 'lots')             { renderLotsList(); refreshLotsFromServer(true); }
+  if (page === 'lot-detail')       { renderLotDetail(); refreshLotsFromServer(true); }
   if (page === 'import-history')   renderImportHistory();
 }
 
@@ -1207,6 +1354,7 @@ function applyRemap() {
   STATE.reportData = applyMapToRaw(STATE.rawData, map);
   buildPalletIndex();
   saveState();
+  syncReportWithServer();
   closeModal('modal-remap');
   const totalPallets = Object.keys(STATE.palletIndex || {}).length;
   showToast(`Mapeamento atualizado! ${totalPallets} pallets consolidados.`, 'success');
@@ -1277,10 +1425,11 @@ function findPalletGlobalLocation(rawPalletId) {
   const stdId = standardizePalletId(rawPalletId);
   if (!stdId) return null;
 
-  // 1. Checa em todos os lotes e grupos (aberto, finalizado ou expedido)
+  // 1. Checa em todos os lotes: grupos E pendentes de agrupamento
   for (const lot of (STATE.lots || [])) {
-    if (!lot || !Array.isArray(lot.groups)) continue;
-    for (const grp of lot.groups) {
+    if (!lot) continue;
+    const isCurrentLot = Boolean(STATE.currentLotId && lot.id === STATE.currentLotId);
+    for (const grp of (lot.groups || [])) {
       if (!grp || !Array.isArray(grp.palletIds)) continue;
       const match = grp.palletIds.some(id => standardizePalletId(id) === stdId);
       if (match) {
@@ -1294,13 +1443,28 @@ function findPalletGlobalLocation(rawPalletId) {
           lotStatus: lot.status || 'aberto',
           groupId: grp.id,
           groupNumber: grp.number,
-          isCurrentLot: Boolean(STATE.currentLotId && lot.id === STATE.currentLotId)
+          isCurrentLot
+        };
+      }
+    }
+    if (Array.isArray(lot.pendingPallets)) {
+      const inLotPending = lot.pendingPallets.some(id => standardizePalletId(id) === stdId);
+      if (inLotPending) {
+        return {
+          found: true,
+          type: 'pending',
+          palletId: stdId,
+          lotId: lot.id,
+          lotNumber: lot.number,
+          lotDest: lot.dest || '',
+          lotStatus: lot.status || 'aberto',
+          isCurrentLot
         };
       }
     }
   }
 
-  // 2. Checa se está na lista de seleção pendente (área de agrupamento) do lote ativo
+  // 2. Fallback: checa seleção pendente local
   if (Array.isArray(STATE.selectedForGroup)) {
     const inPending = STATE.selectedForGroup.some(id => standardizePalletId(id) === stdId);
     if (inPending) {
@@ -1370,7 +1534,7 @@ function openNewLotModal() {
   openModal('modal-new-lot');
 }
 
-function createNewLot() {
+async function createNewLot() {
   const destEl = document.getElementById('lot-dest');
   const dest = destEl ? destEl.value.trim() : '';
   if (!dest) { showToast('Informe o destino do lote.', 'warning'); return; }
@@ -1392,27 +1556,45 @@ function createNewLot() {
     chosenImpName = STATE.currentImportFilename;
   }
 
-  const lot = {
-    id: 'LOT-' + Date.now(),
-    number: STATE.lots.length + 1,
-    dest,
-    obs: obsEl ? obsEl.value.trim() : '',
-    createdAt: new Date().toLocaleString('pt-BR'),
-    status: 'aberto',
-    groups: [],
-    importacaoId: chosenImpId || null,
-    importacaoArquivo: chosenImpName || null
-  };
-  STATE.lots.unshift(lot);
-  saveState();
-  closeModal('modal-new-lot');
-  showToast(`Lote #${lot.number} criado com sucesso!`, 'success');
-  openLotDetail(lot.id);
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch('/api/expedicao-tim/lotes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dest,
+        obs: obsEl ? obsEl.value.trim() : '',
+        importacaoId: chosenImpId || null,
+        importacaoArquivo: chosenImpName || null,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success || !data.lot) {
+      playBeep('error');
+      showToast(data.error || 'Erro ao criar lote no servidor.', 'error');
+      updateSaveIndicator('local');
+      return;
+    }
+
+    if (Array.isArray(data.lots)) {
+      applyServerLots(data.lots, data.revision);
+    }
+    closeModal('modal-new-lot');
+    showToast(`Lote #${data.lot.number} criado com sucesso!`, 'success');
+    openLotDetail(data.lot.id);
+  } catch (err) {
+    console.error('Erro ao criar lote:', err);
+    playBeep('error');
+    showToast('Erro de conexão ao criar lote. Verifique a rede e tente novamente.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
 function openLotDetail(lotId) {
   STATE.currentLotId = lotId;
-  STATE.selectedForGroup = [];
+  const lot = STATE.lots.find(l => l.id === lotId);
+  STATE.selectedForGroup = (lot && Array.isArray(lot.pendingPallets)) ? [...lot.pendingPallets] : [];
   showPage('lot-detail');
 }
 
@@ -1421,9 +1603,11 @@ function getCurrentLot() {
 }
 
 // ============================================================
-// SCANNING (BIPAGEM COM ENTER AUTOMÁTICO)
+// SCANNING (BIPAGEM COM FILA SEQUENCIAL & TRAVA ATÔMICA NO SERVIDOR)
 // ============================================================
 let scanDebounceTimer = null;
+const scanQueue = [];
+let scanQueueRunning = false;
 
 function handleScanInput(e) {
   const val = e.target.value.trim();
@@ -1452,11 +1636,8 @@ function handleScanKey(e) {
   }
 }
 
-let isProcessingScan = false;
-
 function processScan() {
   if (scanDebounceTimer) clearTimeout(scanDebounceTimer);
-  if (isProcessingScan) return;
 
   const lot = getCurrentLot();
   if (!lot) return;
@@ -1471,148 +1652,192 @@ function processScan() {
   const raw = input.value.trim();
   if (!raw) return;
 
-  // IMEDIATO: Limpa o input no instante zero para travar disparo duplo de Enter ou leitor rápido
+  // IMEDIATO: Limpa o input no instante zero para não perder o próximo bipe do leitor
   input.value = '';
-  isProcessingScan = true;
+  const ids = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  if (!ids.length) return;
+
+  scanQueue.push({ lotId: lot.id, ids });
+  drainScanQueue();
+}
+
+async function drainScanQueue() {
+  if (scanQueueRunning) return;
+  scanQueueRunning = true;
 
   try {
-    const ids = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-    const batchSeen = new Set();
-    let addedAny = false;
+    while (scanQueue.length > 0) {
+      const item = scanQueue.shift();
+      const { lotId, ids } = item;
 
-    for (const rawId of ids) {
-      if (!rawId) continue;
-      const palletId = standardizePalletId(rawId);
-      if (!palletId) continue;
-
-      if (batchSeen.has(palletId)) {
-        playBeep('error');
-        showToast(`⚠️ Pallet ${palletId} duplicado na mesma leitura.`, 'warning');
-        continue;
-      }
-      batchSeen.add(palletId);
-
-      // Trava Global de Unicidade: impede duplicar no mesmo lote OU em qualquer outro lote da expedição!
-      const loc = findPalletGlobalLocation(palletId);
-      if (loc) {
-        playBeep('error');
-        if (loc.isCurrentLot) {
-          if (loc.type === 'pending') {
-            showToast(`⚠️ Pallet ${palletId} já está na área de agrupamento deste lote!`, 'warning');
-          } else {
-            showToast(`⚠️ Pallet ${palletId} já está adicionado ao Grupo #${loc.groupNumber} deste lote!`, 'warning');
-          }
-        } else {
-          const stMap = { aberto: 'Em Aberto', finalizado: 'Finalizado', expedido: 'Expedido' };
-          const st = stMap[loc.lotStatus] || loc.lotStatus;
-          showToast(`🚫 Bloqueado: Pallet ${palletId} já foi bipado no Lote #${loc.lotNumber} (${loc.lotDest || 'Sem destino'} · ${st})!`, 'error');
-        }
-        continue;
-      }
-
-      const p = getPalletSummary(palletId);
-      if (!p && STATE.reportData.length > 0) {
-        showToast(`Pallet ${palletId} não encontrado no relatório importado.`, 'info');
-      }
-
-      if (p && p.totalBoxes >= 30) {
-        const group = {
-          id: 'GRP-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-          number: lot.groups.length + 1,
-          palletIds: [palletId],
-          totalUnits: p.totalUnits || 0,
-          totalBoxes: p.totalBoxes || 0,
-          model: p.model || '—',
-          dest: p.dest || '—',
-          palletDetails: [{
-            palletId: p.palletId || palletId,
-            rawId: p.rawId || palletId,
-            model: p.model || '—',
+      // Monta metadados dos pallets a partir da planilha local para o servidor gravar snapshot completo
+      const palletInfos = {};
+      const cleanIds = [];
+      for (const rawId of ids) {
+        const stdId = standardizePalletId(rawId);
+        if (!stdId) continue;
+        cleanIds.push(stdId);
+        const p = getPalletSummary(stdId);
+        if (p) {
+          palletInfos[stdId] = {
+            palletId: p.palletId || stdId,
+            rawId: p.rawId || rawId,
             totalUnits: p.totalUnits || 0,
             totalBoxes: p.totalBoxes || 0,
+            model: p.model || '—',
             dest: p.dest || '—',
             boxesList: p.boxesList || []
-          }],
-          createdAt: new Date().toLocaleString('pt-BR'),
-        };
-        lot.groups.push(group);
-        saveState();
-        playBeep('success');
-        showToast(`✅ Pallet completo ${palletId} (${p.totalBoxes} caixas) adicionado automaticamente ao lote!`, 'success');
-        addedAny = true;
-      } else {
-        STATE.selectedForGroup.push(palletId);
-        saveState();
-        playBeep('success');
-        const bCount = p ? p.totalBoxes : 0;
-        showToast(`📦 Pallet ${palletId} com ${bCount} caixa(s) adicionado à área de agrupamento.`, 'info');
-        addedAny = true;
+          };
+        }
+      }
+
+      if (!cleanIds.length) continue;
+
+      try {
+        updateSaveIndicator('saving');
+        const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lotId)}/bipar`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            palletIds: cleanIds,
+            palletInfos,
+            usuario: getCurrentOperatorName()
+          })
+        });
+        const data = await res.json();
+
+        if (!res.ok || !data.success) {
+          playBeep('error');
+          showToast(data.error || 'Não foi possível registrar a bipagem no servidor.', 'error');
+          if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+          continue;
+        }
+
+        if (Array.isArray(data.lots)) {
+          applyServerLots(data.lots, data.revision);
+        }
+
+        const results = Array.isArray(data.results) ? data.results : [];
+        let hasError = false;
+        let hasSuccess = false;
+
+        for (const r of results) {
+          if (r.status === 'duplicate_batch') {
+            hasError = true;
+            showToast(`⚠️ Pallet ${r.palletId} duplicado na mesma leitura.`, 'warning');
+          } else if (r.status === 'duplicate' && r.location) {
+            hasError = true;
+            const loc = r.location;
+            if (loc.isCurrentLot) {
+              if (loc.type === 'pending') {
+                showToast(`⚠️ Pallet ${r.palletId} já está na área de agrupamento deste lote!`, 'warning');
+              } else {
+                showToast(`⚠️ Pallet ${r.palletId} já está adicionado ao Grupo #${loc.groupNumber} deste lote!`, 'warning');
+              }
+            } else {
+              const stMap = { aberto: 'Em Aberto', finalizado: 'Finalizado', expedido: 'Expedido' };
+              const st = stMap[loc.lotStatus] || loc.lotStatus;
+              const onde = loc.type === 'pending' ? ' (aguardando agrupamento)' : '';
+              showToast(`🚫 Bloqueado: Pallet ${r.palletId} já foi bipado no Lote #${loc.lotNumber} (${loc.lotDest || 'Sem destino'} · ${st})${onde}!`, 'error');
+            }
+          } else if (r.status === 'added_group') {
+            hasSuccess = true;
+            showToast(`✅ Pallet completo ${r.palletId} (${r.totalBoxes} caixas) adicionado automaticamente ao lote!`, 'success');
+          } else if (r.status === 'added_pending') {
+            hasSuccess = true;
+            if (!r.foundInReport && STATE.reportData.length > 0) {
+              showToast(`Pallet ${r.palletId} não encontrado no relatório importado.`, 'info');
+            }
+            showToast(`📦 Pallet ${r.palletId} com ${r.totalBoxes || 0} caixa(s) adicionado à área de agrupamento.`, 'info');
+          }
+        }
+
+        if (hasError) playBeep('error');
+        else if (hasSuccess) playBeep('success');
+      } catch (err) {
+        console.error('Erro de rede na bipagem:', err);
+        playBeep('error');
+        showToast('❌ Sem conexão com o servidor. Bipagem não registrada — tente novamente.', 'error');
+        updateSaveIndicator('local');
       }
     }
-
-    if (addedAny) {
-      renderLotDetail();
-    }
   } finally {
-    isProcessingScan = false;
+    scanQueueRunning = false;
     setTimeout(() => {
       const inp = document.getElementById('scan-input');
       if (inp) inp.focus();
-    }, 50);
+    }, 40);
   }
 }
 
-function toggleGroupSelection(palletId) {
+async function toggleGroupSelection(palletId) {
+  const lot = getCurrentLot();
+  if (!lot) return;
   const stdId = standardizePalletId(palletId);
-  const idx = STATE.selectedForGroup.findIndex(id => standardizePalletId(id) === stdId);
-  if (idx >= 0) {
-    STATE.selectedForGroup.splice(idx, 1);
-  } else {
-    const loc = findPalletGlobalLocation(stdId);
-    if (loc && loc.type === 'group') {
+  if (!stdId) return;
+
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/pendentes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'toggle',
+        palletId: stdId,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
       playBeep('error');
-      showToast(`Pallet ${stdId} já está alocado no Grupo #${loc.groupNumber} do Lote #${loc.lotNumber}!`, 'warning');
+      showToast(data.error || 'Erro ao alterar seleção pendente.', 'warning');
+      if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
       return;
     }
-    STATE.selectedForGroup.push(stdId);
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+  } catch (err) {
+    console.error('Erro ao atualizar seleção pendente:', err);
+    playBeep('error');
+    showToast('Erro de conexão ao atualizar pallets pendentes.', 'error');
+    updateSaveIndicator('local');
   }
-  saveState();
-  renderPendingGroup();
 }
 
-function clearSelection() {
-  STATE.selectedForGroup = [];
-  saveState();
-  renderLotDetail();
-}
-
-function createGroup() {
+async function clearSelection() {
   const lot = getCurrentLot();
-  if (!lot || !STATE.selectedForGroup || STATE.selectedForGroup.length === 0) return;
-
-  // Deduplica usando standardizePalletId e valida se nenhum já está alocado
-  const uniqueIds = [];
-  const seenInGroup = new Set();
-  for (const rawId of STATE.selectedForGroup) {
-    const stdId = standardizePalletId(rawId);
-    if (!stdId || seenInGroup.has(stdId)) continue;
-    seenInGroup.add(stdId);
-
-    const loc = findPalletGlobalLocation(stdId);
-    if (loc && loc.type === 'group') {
-      showToast(`Pallet ${stdId} já está alocado em um grupo e foi desconsiderado.`, 'warning');
-      continue;
+  if (!lot) return;
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/pendentes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'clear',
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (res.ok && data.success && Array.isArray(data.lots)) {
+      applyServerLots(data.lots, data.revision);
+    } else {
+      showToast(data.error || 'Erro ao limpar pendentes.', 'warning');
     }
-    uniqueIds.push(stdId);
+  } catch (err) {
+    console.error('Erro ao limpar seleção pendente:', err);
+    showToast('Erro de conexão ao limpar seleção.', 'error');
+    updateSaveIndicator('local');
   }
+}
 
-  if (uniqueIds.length === 0) {
-    STATE.selectedForGroup = [];
-    saveState();
-    renderLotDetail();
-    showToast('Nenhum pallet válido restante para agrupar.', 'warning');
-    return;
-  }
+async function createGroup() {
+  const lot = getCurrentLot();
+  const pendingIds = (lot && Array.isArray(lot.pendingPallets) && lot.pendingPallets.length > 0)
+    ? lot.pendingPallets
+    : (STATE.selectedForGroup || []);
+  if (!lot || pendingIds.length === 0) return;
+
+  const uniqueIds = [...new Set(pendingIds.map(standardizePalletId).filter(Boolean))];
+  if (uniqueIds.length === 0) return;
 
   const sum = getGroupSummary(uniqueIds);
   if (sum.totalBoxes > 30) {
@@ -1621,97 +1846,165 @@ function createGroup() {
     }
   }
 
-  const groupPalletDetails = uniqueIds.map(id => {
+  const palletInfos = {};
+  uniqueIds.forEach(id => {
     const p = getPalletSummary(id);
-    return {
-      palletId: id,
-      rawId: id,
-      model: p ? p.model : '—',
-      totalUnits: p ? p.totalUnits : 0,
-      totalBoxes: p ? p.totalBoxes : 0,
-      dest: p ? p.dest : '—',
-      boxesList: p ? p.boxesList : []
-    };
-  });
-
-  const group = {
-    id: 'GRP-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
-    number: lot.groups.length + 1,
-    palletIds: uniqueIds,
-    totalUnits: sum.totalUnits || 0,
-    totalBoxes: sum.totalBoxes || 0,
-    model: sum.model || '—',
-    dest: sum.dest || '—',
-    palletDetails: groupPalletDetails,
-    createdAt: new Date().toLocaleString('pt-BR'),
-  };
-  lot.groups.push(group);
-  STATE.selectedForGroup = [];
-  saveState();
-  playBeep('success');
-  showToast(`Grupo #${group.number} formado com ${group.palletIds.length} pallet(s) (${sum.totalBoxes} caixas, ${sum.totalUnits} peças).`, 'success');
-  renderLotDetail();
-}
-
-function ungroup(groupId) {
-  const lot = getCurrentLot();
-  if (!lot) return;
-  const grp = lot.groups.find(g => g.id === groupId);
-  if (!grp) return;
-
-  lot.groups = lot.groups.filter(g => g.id !== groupId);
-  lot.groups.forEach((g, i) => g.number = i + 1);
-
-  grp.palletIds.forEach(id => {
-    const stdId = standardizePalletId(id);
-    if (!stdId) return;
-    if (!STATE.selectedForGroup.some(selId => standardizePalletId(selId) === stdId)) {
-      STATE.selectedForGroup.push(stdId);
+    if (p) {
+      palletInfos[id] = {
+        palletId: p.palletId || id,
+        rawId: p.rawId || id,
+        model: p.model || '—',
+        totalUnits: p.totalUnits || 0,
+        totalBoxes: p.totalBoxes || 0,
+        dest: p.dest || '—',
+        boxesList: p.boxesList || []
+      };
     }
   });
 
-  saveState();
-  renderLotDetail();
-  showToast(`Grupo #${grp.number} desagrupado! Os pallets voltaram para a seleção pendente.`, 'info');
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/agrupar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        palletIds: uniqueIds,
+        palletInfos,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      playBeep('error');
+      showToast(data.error || 'Erro ao formar grupo no servidor.', 'warning');
+      if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+      return;
+    }
+
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    playBeep('success');
+    const g = data.group;
+    showToast(`Grupo #${g.number} formado com ${g.palletIds.length} pallet(s) (${g.totalBoxes} caixas, ${g.totalUnits} peças).`, 'success');
+  } catch (err) {
+    console.error('Erro ao agrupar:', err);
+    playBeep('error');
+    showToast('Erro de conexão ao formar grupo. Tente novamente.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
-function removeGroup(groupId) {
+async function ungroup(groupId) {
+  const lot = getCurrentLot();
+  if (!lot) return;
+
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/desagrupar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        groupId,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || 'Erro ao desagrupar.', 'warning');
+      if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+      return;
+    }
+
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    showToast(`Grupo #${data.removedGroupNumber || ''} desagrupado! Os pallets voltaram para a seleção pendente.`, 'info');
+  } catch (err) {
+    console.error('Erro ao desagrupar:', err);
+    showToast('Erro de conexão ao desagrupar.', 'error');
+    updateSaveIndicator('local');
+  }
+}
+
+async function removeGroup(groupId) {
   const lot = getCurrentLot();
   if (!lot) return;
   if (!confirm('Deseja remover este grupo do lote?')) return;
-  lot.groups = lot.groups.filter(g => g.id !== groupId);
-  lot.groups.forEach((g, i) => g.number = i + 1);
-  saveState();
-  renderLotDetail();
-  showToast('Grupo removido do lote.', 'warning');
+
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/grupo/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usuario: getCurrentOperatorName() })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || 'Erro ao remover grupo.', 'warning');
+      if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+      return;
+    }
+
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    showToast('Grupo removido do lote.', 'warning');
+  } catch (err) {
+    console.error('Erro ao remover grupo:', err);
+    showToast('Erro de conexão ao remover grupo.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
-function finalizeLot() {
+async function finalizeLot() {
   const lot = getCurrentLot();
   if (!lot) return;
   if (!lot.groups.length) { showToast('Adicione ao menos um grupo antes de finalizar.', 'warning'); return; }
   if (!confirm(`Finalizar o lote #${lot.number}? Não será possível adicionar mais pallets diretamente.`)) return;
-  lot.status = 'finalizado';
-  saveState();
-  showToast(`Lote #${lot.number} finalizado com sucesso! Agora você pode expedir este lote.`, 'success');
-  renderLotDetail();
-  renderLotsList();
-  renderDashboard();
+
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'finalizado', usuario: getCurrentOperatorName() })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || 'Erro ao finalizar lote.', 'warning');
+      return;
+    }
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    showToast(`Lote #${lot.number} finalizado com sucesso! Agora você pode expedir este lote.`, 'success');
+  } catch (err) {
+    console.error('Erro ao finalizar lote:', err);
+    showToast('Erro de conexão ao finalizar lote.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
-function reopenLot(lotId) {
+async function reopenLot(lotId) {
   const lot = lotId ? STATE.lots.find(l => l.id === lotId) : getCurrentLot();
   if (!lot) return;
   if (!confirm(`Reabrir o lote #${lot.number}? O status voltará para "Em Aberto" e permitirá adicionar pallets.`)) return;
-  lot.status = 'aberto';
-  saveState();
-  renderLotDetail();
-  renderLotsList();
-  renderDashboard();
-  showToast(`Lote #${lot.number} reaberto com sucesso.`, 'info');
+
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'aberto', usuario: getCurrentOperatorName() })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || 'Erro ao reabrir lote.', 'warning');
+      return;
+    }
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    showToast(`Lote #${lot.number} reaberto com sucesso.`, 'info');
+  } catch (err) {
+    console.error('Erro ao reabrir lote:', err);
+    showToast('Erro de conexão ao reabrir lote.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
-function revertExpedicao(lotId) {
+async function revertExpedicao(lotId) {
   const lot = lotId ? STATE.lots.find(l => l.id === lotId) : getCurrentLot();
   if (!lot) return;
   if (!confirm(`Deseja estornar a expedição do lote #${lot.number}? O status voltará para "Finalizado".`)) return;
@@ -1734,26 +2027,32 @@ function revertExpedicao(lotId) {
 
   const loteIdent = (lot.expeditionData && lot.expeditionData.loteIdent) ? lot.expeditionData.loteIdent : `${lot.number}_${new Date().getFullYear().toString().slice(-2)}`;
 
-  lot.status = 'finalizado';
-  saveState();
-  renderLotDetail();
-  renderLotsList();
-  renderDashboard();
-
-  fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/estornar`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      loteIdent,
-      serials: Array.from(lotSerials)
-    })
-  }).then(r => r.json()).then(res => {
-    if (res && res.revertedUnits !== undefined) {
-      console.info(`[Estorno] ${res.revertedUnits} unidades retornadas para 'Recebida'.`);
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/estornar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        loteIdent,
+        serials: Array.from(lotSerials),
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      showToast(data.error || 'Erro ao estornar expedição no servidor.', 'error');
+      return;
     }
-  }).catch(err => console.warn('Erro ao notificar backend sobre estorno:', err));
-
-  showToast(`Expedição do lote #${lot.number} estornada.`, 'warning');
+    if (Array.isArray(data.lots)) applyServerLots(data.lots, data.revision);
+    if (data.revertedUnits !== undefined) {
+      console.info(`[Estorno] ${data.revertedUnits} unidades retornadas para 'Recebida'.`);
+    }
+    showToast(`Expedição do lote #${lot.number} estornada.`, 'warning');
+  } catch (err) {
+    console.error('Erro ao estornar lote:', err);
+    showToast('Erro de conexão ao estornar lote.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
 let CURRENT_EXP_LOT_ID = null;
@@ -1811,7 +2110,7 @@ function openExpedirModal(lotId) {
   openModal('modal-expedir-lote');
 }
 
-function confirmExpedicao() {
+async function confirmExpedicao() {
   const lot = CURRENT_EXP_LOT_ID ? STATE.lots.find(l => l.id === CURRENT_EXP_LOT_ID) : getCurrentLot();
   if (!lot) return;
 
@@ -1833,7 +2132,7 @@ function confirmExpedicao() {
     localStorage.setItem('last_exp_responsavel', responsavel);
   }
 
-  lot.expeditionData = {
+  const expeditionData = {
     responsavel,
     dataHora,
     cliente,
@@ -1849,7 +2148,6 @@ function confirmExpedicao() {
     ajudante,
     expedidoEm: new Date().toISOString()
   };
-  lot.status = 'expedido';
 
   // Coletar pallets e seriais de todas as unidades contidas no lote
   const allPalletIds = (lot.groups || []).flatMap(g => (g.palletIds || []).map(standardizePalletId));
@@ -1875,31 +2173,42 @@ function confirmExpedicao() {
 
   const serialsArray = Array.from(lotSerials);
 
-  // Notificar backend para atualizar status das unidades para 'Expedida' no banco de dados
-  fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/expedir`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      expeditionData: lot.expeditionData,
-      serials: serialsArray,
-      pallets: allPalletIds
-    })
-  }).then(r => r.json()).then(res => {
-    if (res && res.updatedUnits !== undefined) {
-      console.info(`[Expedição] ${res.updatedUnits} unidades marcadas com status 'Expedida' no banco de dados.`);
+  try {
+    updateSaveIndicator('saving');
+    const res = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/expedir`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expeditionData,
+        serials: serialsArray,
+        pallets: allPalletIds,
+        usuario: getCurrentOperatorName()
+      })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      playBeep('error');
+      showToast(data.error || 'Erro ao expedir lote no servidor.', 'error');
+      updateSaveIndicator('local');
+      return;
     }
-  }).catch(err => {
-    console.warn('Erro ao notificar backend sobre unidades expedidas:', err);
-  });
 
-  saveState();
-  closeModal('modal-expedir-lote');
-  renderLotDetail();
-  renderLotsList();
-  renderDashboard();
+    if (data.updatedUnits !== undefined) {
+      console.info(`[Expedição] ${data.updatedUnits} unidades marcadas com status 'Expedida' no banco de dados.`);
+    }
+    if (Array.isArray(data.lots)) {
+      applyServerLots(data.lots, data.revision);
+    }
 
-  showToast(`Lote #${lot.number} expedido com sucesso! Romaneio gerado.`, 'success');
-  openRomaneioModal(lot.id);
+    closeModal('modal-expedir-lote');
+    showToast(`Lote #${lot.number} expedido com sucesso! Romaneio gerado.`, 'success');
+    openRomaneioModal(lot.id);
+  } catch (err) {
+    console.error('Erro ao expedir lote:', err);
+    playBeep('error');
+    showToast('Erro de conexão ao expedir lote. Tente novamente.', 'error');
+    updateSaveIndicator('local');
+  }
 }
 
 function openRomaneioModal(lotId) {
@@ -2360,10 +2669,10 @@ function renderLotDetail() {
     }).join('');
   }
 
-  if (isAberto) {
+  if (isAberto && !document.querySelector('.modal-overlay.open')) {
     setTimeout(() => {
       const inp = document.getElementById('scan-input');
-      if (inp && document.activeElement !== inp) inp.focus();
+      if (inp && document.activeElement !== inp && !document.querySelector('.modal-overlay.open')) inp.focus();
     }, 60);
   }
 }
@@ -2372,7 +2681,9 @@ function renderPendingGroup() {
   const wrap = document.getElementById('pending-group-wrap');
   const list = document.getElementById('pending-group-list');
   const counter = document.getElementById('pending-group-counter');
-  const sel = STATE.selectedForGroup;
+  const lot = getCurrentLot();
+  const sel = (lot && Array.isArray(lot.pendingPallets)) ? lot.pendingPallets : (STATE.selectedForGroup || []);
+  STATE.selectedForGroup = [...sel];
 
   if (!wrap || !list) return;
 
@@ -2414,6 +2725,7 @@ function renderLotsList() {
 
   container.innerHTML = STATE.lots.map(lot => {
     const allPalletIds = lot.groups.flatMap(g => g.palletIds);
+    const pendingCount = Array.isArray(lot.pendingPallets) ? lot.pendingPallets.length : 0;
     const lotSummary = getLotConsolidatedSummary(lot);
 
     let badgeClass = 'badge-yellow';
@@ -2440,6 +2752,7 @@ function renderLotsList() {
           </div>
           <div class="lot-stats">
             ${lot.groups.length} grupo(s) / pallet(s) físico(s) · ${allPalletIds.length} pallet ID(s) · <strong style="color:#6ee7b7">${lotSummary.totalUnits} peças</strong> · <strong style="color:#fcd34d">${lotSummary.totalBoxes} caixas</strong>
+            ${pendingCount > 0 ? ` · <span style="color:#f59e0b;font-weight:700;">⏳ ${pendingCount} pendente(s) p/ agrupar</span>` : ''}
             ${lotSummary.model ? '· ' + lotSummary.model : ''}
           </div>
         </div>
@@ -2961,16 +3274,21 @@ function initExpedicaoTim() {
     });
   }
 
-  window.addEventListener('beforeunload', () => {
-    saveState();
-  });
+  // Ao retornar para esta aba/janela, PUXA os dados atualizados do servidor (nunca sobrescreve!)
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      saveState();
+    if (document.visibilityState === 'visible') {
+      refreshLotsFromServer(true);
+    }
+  });
+  window.addEventListener('focus', () => {
+    const timSection = document.getElementById('expedicao-tim');
+    if (timSection && timSection.classList.contains('active')) {
+      refreshLotsFromServer(true);
     }
   });
 
   loadState();
+  initRealtimeSync();
   updateStorageBar();
   updateSaveIndicator();
   renderDashboard();
