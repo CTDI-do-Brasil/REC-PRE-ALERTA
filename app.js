@@ -1,4 +1,4 @@
-const CURRENT_APP_VERSION = 'v1.6.1';
+const CURRENT_APP_VERSION = 'v1.6.2';
 
 function startVersionPolling() {
     setInterval(async () => {
@@ -976,61 +976,159 @@ const fileUpload = document.getElementById('file-upload');
 
 uploadZone.addEventListener('click', () => fileUpload.click());
 
+const DEFAULT_UPLOAD_ZONE_HTML = `
+    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+    <p>Arraste o arquivo aqui ou <strong>clique para selecionar</strong></p>
+`;
+
 fileUpload.addEventListener('change', (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    e.target.value = '';
 
     uploadZone.innerHTML = '<p>Processando <strong>' + file.name + '</strong>...</p>';
 
-    // upload original file to MinIO in background (presigned URL flow)
-    uploadFileToMinio(file).then(info => {
-        if (info) {
-            // optionally show some UI or save objectName to local DB
-            console.log('File stored in MinIO as', info.objectName);
-        }
-    }).catch(err => console.warn('MinIO upload failed', err));
-
-    if (file.name.endsWith('.csv')) {
+    if (file.name.toLowerCase().endsWith('.csv')) {
         Papa.parse(file, {
             header: true,
             skipEmptyLines: true,
-            complete: async (results) => { await savePreAlertaData(results.data); }
+            complete: async (results) => { await savePreAlertaData(results.data, file); }
         });
-    } else if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
+    } else if (file.name.toLowerCase().endsWith('.xlsx') || file.name.toLowerCase().endsWith('.xls')) {
         const reader = new FileReader();
-        reader.onload = async (e) => {
-            const data = new Uint8Array(e.target.result);
+        reader.onload = async (ev) => {
+            const data = new Uint8Array(ev.target.result);
             const workbook = XLSX.read(data, { type: 'array' });
             const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-            const jsonData = XLSX.utils.sheet_to_json(firstSheet);
-            await savePreAlertaData(jsonData);
+            const jsonData = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
+            await savePreAlertaData(jsonData, file);
         };
         reader.readAsArrayBuffer(file);
     }
 });
 
-async function savePreAlertaData(data) {
+function detectPreAlertaColumns(rows) {
+    const cleanKey = (k) => String(k || '').trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+    const headerSet = new Set();
+    for (const row of rows.slice(0, 50)) {
+        Object.keys(row || {}).forEach(k => headerSet.add(k));
+    }
+    const headers = Array.from(headerSet);
+
+    const findByPriority = (matchers) => {
+        for (const fn of matchers) {
+            const found = headers.find(k => fn(cleanKey(k)));
+            if (found) return found;
+        }
+        return null;
+    };
+
+    const serialKey = findByPriority([
+        ck => ck === 'SERIAL',
+        ck => ck === 'SERIAL NUMBER' || ck === 'SERIAL_NUMBER' || ck === 'NUMERO DE SERIE' || ck === 'N SERIE' || ck === 'SERIE' || ck === 'SN'
+    ]);
+
+    const codKey = findByPriority([
+        ck => ck === 'CODIGO',
+        ck => ck === 'TM',
+        ck => ck === 'COD',
+        ck => ck.startsWith('CODIGO') || ck.startsWith('COD_') || ck.startsWith('COD ') || ck.startsWith('COD.'),
+        ck => ck === 'SKU' || ck === 'SAP' || ck === 'MATERIAL'
+    ]);
+
+    const descKey = findByPriority([
+        ck => ck.includes('DESCRI'),
+        ck => ck.includes('DENOMINA'),
+        ck => ck === 'DESC' || ck.startsWith('DESC ') || ck.startsWith('DESC.') || ck.startsWith('DESC_'),
+        ck => ck === 'PRODUTO' || ck === 'EQUIPAMENTO'
+    ]);
+
+    const fabKey = findByPriority([
+        ck => ck.includes('FABRI'),
+        ck => ck === 'MARCA' || ck === 'FORNECEDOR' || ck === 'VENDOR' || ck === 'MANUFACTURER'
+    ]);
+
+    return { headers, serialKey, codKey, descKey, fabKey };
+}
+
+async function savePreAlertaData(data, originalFile = null) {
+    if (!Array.isArray(data) || data.length === 0) {
+        uploadZone.innerHTML = `<p style="color: orange;">A planilha está vazia.</p>`;
+        return;
+    }
+
+    const { headers, serialKey, codKey, descKey, fabKey } = detectPreAlertaColumns(data);
+
+    if (!serialKey) {
+        uploadZone.innerHTML = `
+            <p style="color: orange;">Coluna <strong>SERIAL</strong> não encontrada na planilha.</p>
+            <p style="font-size: 0.8rem; margin-top: 6px; color: var(--text-secondary);">Cabeçalhos detectados: ${headers.join(', ') || '(nenhum)'}</p>
+        `;
+        return;
+    }
+
+    const missingCols = [];
+    if (!codKey) missingCols.push('CÓDIGO (ex.: CODIGO ou TM)');
+    if (!descKey) missingCols.push('DESCRIÇÃO (ex.: DESCRIÇÃO ou DENOMINAÇÃO)');
+    if (!fabKey) missingCols.push('FABRICANTE');
+
+    if (missingCols.length > 0) {
+        const proceed = confirm(
+            `⚠️ ATENÇÃO: Coluna(s) não reconhecida(s) na planilha!\n\n` +
+            `Colunas ausentes:\n• ${missingCols.join('\n• ')}\n\n` +
+            `Cabeçalhos encontrados no arquivo:\n${headers.join(' | ')}\n\n` +
+            `Mapeamento detectado:\n` +
+            `• SERIAL: ${serialKey}\n` +
+            `• CÓDIGO: ${codKey || 'NÃO ENCONTRADA (ficará em branco)'}\n` +
+            `• DESCRIÇÃO: ${descKey || 'NÃO ENCONTRADA (ficará em branco)'}\n` +
+            `• FABRICANTE: ${fabKey || 'NÃO ENCONTRADA (ficará em branco)'}\n\n` +
+            `Recomendação: clique em CANCELAR, ajuste o nome da coluna na planilha e importe novamente.\n` +
+            `Deseja importar mesmo assim?`
+        );
+        if (!proceed) {
+            uploadZone.innerHTML = DEFAULT_UPLOAD_ZONE_HTML;
+            return;
+        }
+    }
+
+    // Upload original file to MinIO in background only after confirmation
+    if (originalFile) {
+        uploadFileToMinio(originalFile).then(info => {
+            if (info) {
+                console.log('File stored in MinIO as', info.objectName);
+            }
+        }).catch(err => console.warn('MinIO upload failed', err));
+    }
+
     let itemsToImport = [];
-    const cleanKey = (k) => k.trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
+    let withCod = 0;
+    let withDesc = 0;
+    let withFab = 0;
 
     for (const row of data) {
-        let serialKey = Object.keys(row).find(k => cleanKey(k) === 'SERIAL');
-        let codKey = Object.keys(row).find(k => {
-            const ck = cleanKey(k);
-            return ck === 'CODIGO' || ck === 'COD' || ck === 'TM' || ck.startsWith('CODIGO') || ck.startsWith('COD_');
-        });
-        let descKey = Object.keys(row).find(k => cleanKey(k).includes('DESCRI'));
-        let fabKey = Object.keys(row).find(k => cleanKey(k).includes('FABRI'));
-
-        if (serialKey && row[serialKey]) {
+        if (row[serialKey] !== undefined && row[serialKey] !== null && String(row[serialKey]).trim() !== '') {
             const rawSerial = String(row[serialKey]).trim().toUpperCase();
             const cleanSerial = rawSerial.replace(/[^A-Z0-9]/g, '');
             if (cleanSerial) {
+                const codigo = codKey && row[codKey] !== undefined && row[codKey] !== null
+                    ? String(row[codKey]).trim().replace(/[^A-Za-z0-9\s-]/g, '').toUpperCase()
+                    : '';
+                const descricao = descKey && row[descKey] !== undefined && row[descKey] !== null
+                    ? String(row[descKey]).trim()
+                    : '';
+                const fabricante = fabKey && row[fabKey] !== undefined && row[fabKey] !== null
+                    ? String(row[fabKey]).trim()
+                    : '';
+
+                if (codigo) withCod++;
+                if (descricao) withDesc++;
+                if (fabricante) withFab++;
+
                 itemsToImport.push({
                     serial: cleanSerial,
-                    codigo: codKey ? String(row[codKey]).trim().replace(/[^A-Za-z0-9\s-]/g, '').toUpperCase() : '',
-                    descricao: descKey ? String(row[descKey]).trim() : '',
-                    fabricante: fabKey ? String(row[fabKey]).trim() : ''
+                    codigo,
+                    descricao,
+                    fabricante
                 });
             }
         }
@@ -1042,6 +1140,7 @@ async function savePreAlertaData(data) {
             const chunkSize = 1000;
             const totalItems = itemsToImport.length;
             let importedCount = 0;
+            let totalRecebimentosBackfilled = 0;
 
             for (let i = 0; i < totalItems; i += chunkSize) {
                 const chunk = itemsToImport.slice(i, i + chunkSize);
@@ -1051,6 +1150,10 @@ async function savePreAlertaData(data) {
                     body: JSON.stringify({ items: chunk })
                 });
                 if (!response.ok) throw new Error('Chunk import failed');
+                const resJson = await response.json().catch(() => ({}));
+                if (resJson && typeof resJson.recebimentosAtualizados === 'number') {
+                    totalRecebimentosBackfilled += resJson.recebimentosAtualizados;
+                }
                 
                 importedCount += chunk.length;
                 const percent = Math.round((importedCount / totalItems) * 100);
@@ -1065,9 +1168,14 @@ async function savePreAlertaData(data) {
             }
             
             await loadPreAlertaCache();
+            const backfillNote = totalRecebimentosBackfilled > 0
+                ? `<p style="font-size: 0.85rem; color: #34d399; margin-top: 6px;">${totalRecebimentosBackfilled} recebimento(s) anterior(es) com campos vazios foram completados automaticamente.</p>`
+                : '';
             uploadZone.innerHTML = `
                 <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="1.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
                 <p><strong>${totalItems}</strong> registros importados com sucesso!</p>
+                <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 6px;">Preenchidos — Código: ${withCod} | Descrição: ${withDesc} | Fabricante: ${withFab}</p>
+                ${backfillNote}
                 <p style="font-size: 0.8rem; margin-top: 8px;">Clique para carregar mais.</p>
             `;
         } catch (err) {

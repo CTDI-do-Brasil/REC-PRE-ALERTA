@@ -100,6 +100,7 @@ async function ensureDBAndMinIO() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_recebimentos_serial_number ON recebimentos (serial_number)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_recebimentos_gpon_id ON recebimentos (gpon_id)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_recebimentos_mac ON recebimentos (mac)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_recebimentos_matched_value ON recebimentos (matched_value)`);
 
     await client.query(`CREATE TABLE IF NOT EXISTS usuarios (
       username TEXT PRIMARY KEY,
@@ -355,22 +356,55 @@ app.post('/api/pre-alerta/import', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    const importedSerials = [];
     for (const item of items) {
       const cleanSerial = sanitizeDataCode(item.serial);
       if (!cleanSerial) continue;
+      importedSerials.push(cleanSerial);
       const cleanCodigo = item.codigo ? String(item.codigo).trim().replace(/[^A-Za-z0-9\s-]/g, '').toUpperCase() : '';
+      const cleanDescricao = item.descricao ? String(item.descricao).trim() : '';
+      const cleanFabricante = item.fabricante ? String(item.fabricante).trim() : '';
       await client.query(
         `INSERT INTO pre_alertas(serial, codigo, descricao, fabricante)
          VALUES($1, $2, $3, $4)
          ON CONFLICT (serial) DO UPDATE SET
-           codigo = EXCLUDED.codigo,
-           descricao = EXCLUDED.descricao,
-           fabricante = EXCLUDED.fabricante`,
-        [cleanSerial, cleanCodigo, item.descricao || '', item.fabricante || '']
+           codigo = COALESCE(NULLIF(TRIM(EXCLUDED.codigo), ''), pre_alertas.codigo),
+           descricao = COALESCE(NULLIF(TRIM(EXCLUDED.descricao), ''), pre_alertas.descricao),
+           fabricante = COALESCE(NULLIF(TRIM(EXCLUDED.fabricante), ''), pre_alertas.fabricante)`,
+        [cleanSerial, cleanCodigo, cleanDescricao, cleanFabricante]
       );
     }
+
+    let recebimentosAtualizados = 0;
+    if (importedSerials.length > 0) {
+      const uniqueSerials = Array.from(new Set(importedSerials));
+      const backfillRes = await client.query(
+        `UPDATE recebimentos r
+         SET
+           codigo = COALESCE(NULLIF(TRIM(r.codigo), ''), NULLIF(TRIM(pa.codigo), ''), r.codigo),
+           descricao = COALESCE(NULLIF(TRIM(r.descricao), ''), NULLIF(TRIM(pa.descricao), ''), r.descricao),
+           fabricante = COALESCE(NULLIF(TRIM(r.fabricante), ''), NULLIF(TRIM(pa.fabricante), ''), r.fabricante)
+         FROM pre_alertas pa
+         WHERE pa.serial = ANY($1)
+           AND r.no_pre_alerta = true
+           AND (
+             (COALESCE(TRIM(r.codigo), '') = '' AND COALESCE(TRIM(pa.codigo), '') != '')
+             OR (COALESCE(TRIM(r.descricao), '') = '' AND COALESCE(TRIM(pa.descricao), '') != '')
+             OR (COALESCE(TRIM(r.fabricante), '') = '' AND COALESCE(TRIM(pa.fabricante), '') != '')
+           )
+           AND (
+             r.matched_value = pa.serial
+             OR r.serial_number = pa.serial
+             OR r.gpon_id = pa.serial
+             OR r.mac = pa.serial
+           )`,
+        [uniqueSerials]
+      );
+      recebimentosAtualizados = backfillRes.rowCount || 0;
+    }
+
     await client.query('COMMIT');
-    res.json({ ok: true, count: items.length });
+    res.json({ ok: true, count: items.length, recebimentosAtualizados });
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error importing pre-alerta data:', err);
@@ -496,14 +530,26 @@ app.get('/api/recebimentos/validate', async (req, res) => {
 
     const checkValues = [s, p, m].filter(Boolean);
     if (checkValues.length > 0) {
-      // Find match
+      // Find match prioritizing rows with the most complete metadata
       const matchResult = await pool.query(
-        'SELECT * FROM pre_alertas WHERE serial = ANY($1)',
+        `SELECT * FROM pre_alertas
+         WHERE serial = ANY($1)
+         ORDER BY (
+           (CASE WHEN COALESCE(TRIM(codigo), '') != '' THEN 1 ELSE 0 END) +
+           (CASE WHEN COALESCE(TRIM(descricao), '') != '' THEN 1 ELSE 0 END) +
+           (CASE WHEN COALESCE(TRIM(fabricante), '') != '' THEN 1 ELSE 0 END)
+         ) DESC`,
         [checkValues]
       );
       if (matchResult.rows.length > 0) {
-        preAlertaMatch = matchResult.rows[0];
-        matchedValue = preAlertaMatch.serial;
+        const best = { ...matchResult.rows[0] };
+        for (const row of matchResult.rows.slice(1)) {
+          if (!best.codigo || !String(best.codigo).trim()) best.codigo = row.codigo || best.codigo;
+          if (!best.descricao || !String(best.descricao).trim()) best.descricao = row.descricao || best.descricao;
+          if (!best.fabricante || !String(best.fabricante).trim()) best.fabricante = row.fabricante || best.fabricante;
+        }
+        preAlertaMatch = best;
+        matchedValue = best.serial;
       }
     }
 
@@ -869,40 +915,59 @@ app.get('/api/recebimentos/sucata/summary', async (req, res) => {
 app.get('/api/recebimentos/report', async (req, res) => {
   const { start, end, noPreAlerta, modelo, status } = req.query;
   try {
-    let query = 'SELECT * FROM recebimentos WHERE 1=1';
+    let query = `
+      SELECT r.*,
+             pa.fabricante AS pa_fabricante,
+             pa.codigo AS pa_codigo,
+             pa.descricao AS pa_descricao
+      FROM recebimentos r
+      LEFT JOIN pre_alertas pa
+        ON r.no_pre_alerta = true
+       AND pa.serial = COALESCE(NULLIF(TRIM(r.matched_value), ''), r.serial_number)
+      WHERE 1=1
+    `;
     const params = [];
     let paramIndex = 1;
 
     if (start) {
-      query += ` AND data_hora >= $${paramIndex}`;
+      query += ` AND r.data_hora >= $${paramIndex}`;
       params.push(`${start} 00:00:00`);
       // or directly formatted string which is timezone-independent
       paramIndex++;
     }
     if (end) {
-      query += ` AND data_hora <= $${paramIndex}`;
+      query += ` AND r.data_hora <= $${paramIndex}`;
       params.push(`${end} 23:59:59`);
       paramIndex++;
     }
     if (noPreAlerta !== undefined) {
-      query += ` AND no_pre_alerta = $${paramIndex}`;
+      query += ` AND r.no_pre_alerta = $${paramIndex}`;
       params.push(noPreAlerta === 'true');
       paramIndex++;
     }
     if (modelo) {
-      query += ` AND modelo = $${paramIndex}`;
+      query += ` AND r.modelo = $${paramIndex}`;
       params.push(modelo);
       paramIndex++;
     }
     if (status) {
-      query += ` AND UPPER(TRIM(status)) = UPPER(TRIM($${paramIndex}))`;
+      query += ` AND UPPER(TRIM(r.status)) = UPPER(TRIM($${paramIndex}))`;
       params.push(status);
       paramIndex++;
     }
 
-    query += ' ORDER BY id ASC';
+    query += ' ORDER BY r.id ASC';
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    const enrichedRows = result.rows.map(row => {
+      const { pa_fabricante, pa_codigo, pa_descricao, ...rest } = row;
+      return {
+        ...rest,
+        fabricante: (rest.fabricante && String(rest.fabricante).trim()) ? rest.fabricante : (pa_fabricante || rest.fabricante || ''),
+        codigo: (rest.codigo && String(rest.codigo).trim()) ? rest.codigo : (pa_codigo || rest.codigo || ''),
+        descricao: (rest.descricao && String(rest.descricao).trim()) ? rest.descricao : (pa_descricao || rest.descricao || '')
+      };
+    });
+    res.json(enrichedRows);
   } catch (err) {
     console.error('Error fetching report data:', err);
     res.status(500).json({ error: 'Failed to fetch report data.' });
@@ -1892,7 +1957,7 @@ const DEFAULT_MODELS_SEED = [
 
 // App Version Check for Auto-Update
 app.get('/api/version', (req, res) => {
-  res.json({ version: 'v1.6.1' });
+  res.json({ version: 'v1.6.2' });
 });
 
 // GET all models from Postgres
