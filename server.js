@@ -4255,49 +4255,109 @@ function findPalletInLots(lots, rawPalletId, currentLotId = null) {
   return null;
 }
 
-// Resolve dados de um pallet a partir do relatório ativo no banco/memória (fallback se cliente não enviar)
+// Consolida as linhas de UMA única importação por pallet (deduplicando seriais repetidos no mesmo pallet)
+function indexSingleImportByPallet(rows) {
+  const localMap = new Map();
+  if (!Array.isArray(rows) || rows.length === 0) return localMap;
+
+  for (const r of rows) {
+    if (!r) continue;
+    const rawId = r.palletId || r.pallet || r.PALLET || r['PALLET ID'];
+    const pId = stdPallet(rawId);
+    if (!pId) continue;
+
+    const boxId = String(r.boxId || r.boxes || r.caixa || r.box || r.volume || '').trim();
+    const model = String(r.model || r.modelo || '').trim();
+    const dest = String(r.dest || r.destino || '').trim();
+    const serial = String(r.serial || '').trim().toUpperCase();
+
+    let entry = localMap.get(pId);
+    if (!entry) {
+      entry = {
+        palletId: pId,
+        rawId: rawId,
+        units: 0,
+        boxesSet: new Set(),
+        modelsCount: {},
+        dest: dest,
+        seenSerials: new Set()
+      };
+      localMap.set(pId, entry);
+    }
+
+    if (serial) {
+      if (entry.seenSerials.has(serial)) continue;
+      entry.seenSerials.add(serial);
+    }
+
+    entry.units += 1;
+    if (boxId) entry.boxesSet.add(boxId);
+    if (model) {
+      entry.modelsCount[model] = (entry.modelsCount[model] || 0) + 1;
+    }
+    if (!entry.dest && dest) entry.dest = dest;
+  }
+
+  return localMap;
+}
+
+// Resolve dados de um pallet considerando SEMPRE a última importação em que ele apareceu (nunca soma/duplica)
 async function resolvePalletInfoFromServer(clientOrPool, stdId) {
-  let rows = (expedicaoTimMemoryStore.relatorio && Array.isArray(expedicaoTimMemoryStore.relatorio.reportData))
+  const toInfo = (entry) => {
+    if (!entry || entry.units === 0) return null;
+    const pModel = Object.keys(entry.modelsCount).sort((a, b) => entry.modelsCount[b] - entry.modelsCount[a])[0] || '—';
+    return {
+      palletId: stdId,
+      rawId: entry.rawId || stdId,
+      totalUnits: entry.units,
+      totalBoxes: entry.boxesSet.size,
+      model: pModel,
+      dest: entry.dest || '—',
+      boxesList: [...entry.boxesSet]
+    };
+  };
+
+  // 1. Primeiro verifica no relatório ativo (mais recente)
+  let activeRows = (expedicaoTimMemoryStore.relatorio && Array.isArray(expedicaoTimMemoryStore.relatorio.reportData))
     ? expedicaoTimMemoryStore.relatorio.reportData
     : [];
 
-  if (rows.length === 0 && clientOrPool) {
+  if (activeRows.length === 0 && clientOrPool) {
     try {
       const repRes = await clientOrPool.query(`SELECT report_data FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`);
       if (repRes.rows.length > 0 && Array.isArray(repRes.rows[0].report_data)) {
-        rows = repRes.rows[0].report_data;
+        activeRows = repRes.rows[0].report_data;
       }
     } catch (e) {}
   }
 
-  let units = 0;
-  const boxes = new Set();
-  const models = new Set();
-  const dests = new Set();
-  let rawId = stdId;
+  const activeEntry = indexSingleImportByPallet(activeRows).get(stdId);
+  if (activeEntry) return toInfo(activeEntry);
 
-  for (const r of rows) {
-    if (!r) continue;
-    const p = stdPallet(r.palletId || r.pallet);
-    if (p !== stdId) continue;
-    rawId = r.palletId || r.pallet || stdId;
-    units += 1;
-    const bx = String(r.boxId || r.boxes || '').trim();
-    if (bx) boxes.add(bx);
-    if (r.model) models.add(String(r.model).trim());
-    if (r.dest) dests.add(String(r.dest).trim());
+  // 2. Se não estiver no relatório ativo, busca nas importações históricas da MAIS RECENTE para a mais antiga e para na primeira
+  if (clientOrPool) {
+    try {
+      const impRes = await clientOrPool.query(
+        `SELECT report_data FROM expedicao_tim_importacoes WHERE report_data IS NOT NULL ORDER BY created_at DESC`
+      );
+      for (const r of (impRes.rows || [])) {
+        const found = indexSingleImportByPallet(r.report_data).get(stdId);
+        if (found) return toInfo(found);
+      }
+    } catch (e) {}
   }
 
-  if (units === 0) return null;
-  return {
-    palletId: stdId,
-    rawId,
-    totalUnits: units,
-    totalBoxes: boxes.size,
-    model: [...models].join(', ') || '—',
-    dest: [...dests].join(', ') || '—',
-    boxesList: [...boxes]
-  };
+  if (Array.isArray(expedicaoTimMemoryStore.importacoes)) {
+    const sortedMem = [...expedicaoTimMemoryStore.importacoes].sort((a, b) =>
+      new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    );
+    for (const imp of sortedMem) {
+      const found = indexSingleImportByPallet(imp.report_data).get(stdId);
+      if (found) return toInfo(found);
+    }
+  }
+
+  return null;
 }
 
 // Executa operação atômica sobre os lotes da Expedição TIM com lock no Postgres + mutex local
@@ -4337,74 +4397,62 @@ async function runExpedicaoTransaction(handler) {
   });
 }
 
-// Auto-hidratação de lotes históricos usando todas as planilhas registradas no PostgreSQL e MinIO
+// Auto-hidratação de lotes históricos considerando SEMPRE a ÚLTIMA importação de cada pallet (sem duplicar!)
 async function hydrateLotsFromImports(lots, activeReportData, poolInstance) {
-  if (!Array.isArray(lots) || lots.length === 0) return { lots: [], palletLookup: {} };
+  if (!Array.isArray(lots)) lots = [];
 
-  let allRows = [];
+  // Montar índice consolidado percorrendo as importações da MAIS RECENTE para a MAIS ANTIGA.
+  // Se o pallet já apareceu numa importação mais recente, TODAS as ocorrências em importações anteriores são ignoradas!
+  const palletMap = new Map();
+  const seenImportIds = new Set();
+
+  const registerImportIfNewer = (rows) => {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    const singleMap = indexSingleImportByPallet(rows);
+    singleMap.forEach((entry, pId) => {
+      if (!palletMap.has(pId)) {
+        palletMap.set(pId, entry);
+      }
+    });
+  };
+
+  // 1. Relatório ativo (tem prioridade máxima por ser a importação ativa mais recente)
   if (Array.isArray(activeReportData) && activeReportData.length > 0) {
-    allRows.push(...activeReportData);
+    registerImportIfNewer(activeReportData);
   }
 
-  // Se o banco estiver ativo, carregar linhas de todas as importações históricas
+  // 2. Importações históricas do PostgreSQL ordenadas da mais recente para a mais antiga
   if (poolInstance) {
     try {
       const impRes = await poolInstance.query(
-        `SELECT id, report_data FROM expedicao_tim_importacoes WHERE report_data IS NOT NULL`
+        `SELECT id, report_data, created_at
+         FROM expedicao_tim_importacoes
+         WHERE report_data IS NOT NULL
+         ORDER BY created_at DESC`
       );
       (impRes.rows || []).forEach(r => {
-        if (Array.isArray(r.report_data)) {
-          allRows.push(...r.report_data);
-        }
+        if (r.id) seenImportIds.add(r.id);
+        registerImportIfNewer(r.report_data);
       });
     } catch (e) {
       console.warn('[Hydration] Aviso ao ler expedicao_tim_importacoes:', e.message);
     }
   }
 
-  // Consultar memória de contingência
+  // 3. Memória de contingência (ordenada da mais recente para a mais antiga, ignorando IDs já lidos do DB)
   if (Array.isArray(expedicaoTimMemoryStore.importacoes)) {
-    expedicaoTimMemoryStore.importacoes.forEach(imp => {
-      if (Array.isArray(imp.report_data)) {
-        allRows.push(...imp.report_data);
+    const sortedMem = [...expedicaoTimMemoryStore.importacoes].sort((a, b) =>
+      new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    );
+    sortedMem.forEach(imp => {
+      if (imp && imp.id && seenImportIds.has(imp.id)) return;
+      if (imp && Array.isArray(imp.report_data)) {
+        registerImportIfNewer(imp.report_data);
       }
     });
   }
 
-  // Montar índice consolidado de todos os pallets conhecidos
-  const palletMap = new Map();
-  allRows.forEach(r => {
-    if (!r) return;
-    const rawId = r.palletId || r.pallet || r.PALLET || r['PALLET ID'];
-    const pId = stdPallet(rawId);
-    if (!pId) return;
-
-    const boxId = String(r.boxId || r.caixa || r.box || r.volume || '').trim();
-    const model = String(r.model || r.modelo || '').trim();
-    const dest = String(r.dest || r.destino || '').trim();
-
-    let entry = palletMap.get(pId);
-    if (!entry) {
-      entry = {
-        palletId: pId,
-        rawId: rawId,
-        units: 0,
-        boxesSet: new Set(),
-        modelsCount: {},
-        dest: dest
-      };
-      palletMap.set(pId, entry);
-    }
-
-    entry.units += 1;
-    if (boxId) entry.boxesSet.add(boxId);
-    if (model) {
-      entry.modelsCount[model] = (entry.modelsCount[model] || 0) + 1;
-    }
-    if (!entry.dest && dest) entry.dest = dest;
-  });
-
-  // Salvar / atualizar grupos de cada lote
+  // Salvar / atualizar grupos de cada lote (e corrigir automaticamente lotes previamente duplicados)
   for (const lot of lots) {
     if (!lot || !Array.isArray(lot.groups)) continue;
     let lotChanged = false;
@@ -4414,44 +4462,50 @@ async function hydrateLotsFromImports(lots, activeReportData, poolInstance) {
       const gPalletIds = (g.palletIds || []).map(stdPallet);
       const isMissingSnapshot = !g.totalUnits || !g.totalBoxes || g.totalUnits === 0 || !Array.isArray(g.palletDetails) || g.palletDetails.length === 0;
 
-      if (isMissingSnapshot) {
-        let sumUnits = 0;
-        let sumBoxes = 0;
-        const gModels = {};
-        let gDest = '';
-        const palletDetails = [];
+      let sumUnits = 0;
+      let sumBoxes = 0;
+      const gModels = {};
+      let gDest = '';
+      const palletDetails = [];
+      let foundAllInMap = gPalletIds.length > 0;
 
-        gPalletIds.forEach(pId => {
-          const pEntry = palletMap.get(pId);
-          if (pEntry) {
-            const pBoxes = pEntry.boxesSet.size || (pEntry.units > 0 ? 1 : 0);
-            const pModel = Object.keys(pEntry.modelsCount).sort((a,b) => pEntry.modelsCount[b] - pEntry.modelsCount[a])[0] || '—';
-            sumUnits += pEntry.units;
-            sumBoxes += pBoxes;
-            if (pModel && pModel !== '—') {
-              gModels[pModel] = (gModels[pModel] || 0) + pEntry.units;
-            }
-            if (pEntry.dest && !gDest) gDest = pEntry.dest;
-            palletDetails.push({
-              palletId: pId,
-              rawId: pEntry.rawId || pId,
-              totalUnits: pEntry.units,
-              totalBoxes: pBoxes,
-              model: pModel,
-              dest: pEntry.dest || ''
-            });
-          } else {
-            palletDetails.push({
-              palletId: pId,
-              rawId: pId,
-              totalUnits: 0,
-              totalBoxes: 0,
-              model: '—',
-              dest: ''
-            });
+      gPalletIds.forEach(pId => {
+        const pEntry = palletMap.get(pId);
+        if (pEntry) {
+          const pBoxes = pEntry.boxesSet.size || (pEntry.units > 0 ? 1 : 0);
+          const pModel = Object.keys(pEntry.modelsCount).sort((a,b) => pEntry.modelsCount[b] - pEntry.modelsCount[a])[0] || '—';
+          sumUnits += pEntry.units;
+          sumBoxes += pBoxes;
+          if (pModel && pModel !== '—') {
+            gModels[pModel] = (gModels[pModel] || 0) + pEntry.units;
           }
-        });
+          if (pEntry.dest && !gDest) gDest = pEntry.dest;
+          palletDetails.push({
+            palletId: pId,
+            rawId: pEntry.rawId || pId,
+            totalUnits: pEntry.units,
+            totalBoxes: pBoxes,
+            model: pModel,
+            dest: pEntry.dest || ''
+          });
+        } else {
+          foundAllInMap = false;
+          palletDetails.push({
+            palletId: pId,
+            rawId: pId,
+            totalUnits: 0,
+            totalBoxes: 0,
+            model: '—',
+            dest: ''
+          });
+        }
+      });
 
+      // Detecta se o grupo estava sem snapshot, em lote aberto com reimportação mais recente, ou multiplicado pelo bug antigo
+      const wasInflatedDuplicate = foundAllInMap && sumUnits > 0 && g.totalUnits > sumUnits && (g.totalUnits % sumUnits === 0);
+      const shouldRefreshOpenLot = lot.status === 'aberto' && foundAllInMap && sumUnits > 0 && (g.totalUnits !== sumUnits || g.totalBoxes !== sumBoxes);
+
+      if (isMissingSnapshot || wasInflatedDuplicate || shouldRefreshOpenLot) {
         // Caso de segurança para Lote 4 caso histórico não esteja no Postgres local
         if (sumUnits === 0 && (lot.id === 'LOT-1793971614810' || lot.number === 4)) {
           sumUnits = 348;

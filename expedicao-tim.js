@@ -66,26 +66,31 @@ function buildPalletIndex() {
         models: new Set(),
         boxes: new Set(),
         destinations: new Set(),
+        seenSerials: new Set(),
         unitCount: 0,
         serials: []
       };
     }
     const p = index[stdId];
+    const serial = r.serial ? String(r.serial).trim().toUpperCase() : '';
+    if (serial) {
+      if (p.seenSerials.has(serial)) continue;
+      p.seenSerials.add(serial);
+    }
+
     p.unitCount++;
     const box = r.boxId || r.boxes;
     if (box) p.boxes.add(String(box).trim());
     if (r.model) p.models.add(String(r.model).trim());
     if (r.dest) p.destinations.add(String(r.dest).trim());
     if (r.serial) p.serials.push(String(r.serial).trim());
+  }
 
-    if (rawId !== stdId && !index[rawId]) {
-      index[rawId] = p;
-    }
-
-    // Grava também no arquivo histórico persistente para nunca perder dados de planilhas anteriores
-    STATE.palletArchive[stdId] = {
-      palletId: stdId,
-      rawId: rawId,
+  // Sobrescreve o arquivo histórico com os dados consolidados desta última importação (nunca soma/duplica)
+  Object.values(index).forEach(p => {
+    STATE.palletArchive[p.palletId] = {
+      palletId: p.palletId,
+      rawId: p.rawId,
       model: [...p.models].join(', ') || '—',
       totalUnits: p.unitCount,
       totalBoxes: p.boxes.size,
@@ -93,12 +98,9 @@ function buildPalletIndex() {
       boxesList: [...p.boxes],
       serials: p.serials
     };
-    if (rawId !== stdId) {
-      STATE.palletArchive[rawId] = STATE.palletArchive[stdId];
-    }
-  }
+  });
 
-  // Registra no arquivo histórico todos os pallets de grupos existentes em lotes
+  // Registra no arquivo histórico apenas pallets de lotes antigos que ainda não estão no arquivo
   if (Array.isArray(STATE.lots)) {
     STATE.lots.forEach(lot => {
       if (!lot || !Array.isArray(lot.groups)) return;
@@ -723,10 +725,11 @@ async function loadStateFromServer() {
     }
 
     if (data.palletLookup && typeof data.palletLookup === 'object') {
-      if (!STATE.palletArchive) STATE.palletArchive = {};
-      Object.assign(STATE.palletArchive, data.palletLookup);
+      // Substitui pelo catálogo deduplicado do servidor (sempre última importação de cada pallet)
+      STATE.palletArchive = Object.assign({}, data.palletLookup);
     }
 
+    buildPalletIndex();
     sanitizeLots();
     saveState();
     renderDashboard();
@@ -1614,7 +1617,8 @@ function handleScanInput(e) {
   if (scanDebounceTimer) clearTimeout(scanDebounceTimer);
   if (!val) return;
 
-  if (STATE.palletIndex && STATE.palletIndex[val]) {
+  const stdVal = standardizePalletId(val);
+  if (STATE.palletIndex && (STATE.palletIndex[val] || (stdVal && STATE.palletIndex[stdVal]))) {
     scanDebounceTimer = setTimeout(() => {
       processScan();
     }, 60);
