@@ -4,6 +4,7 @@ const cors = require('cors');
 const Minio = require('minio');
 const { Pool } = require('pg');
 const path = require('path');
+const zlib = require('zlib');
 
 const app = express();
 app.use(cors());
@@ -409,6 +410,541 @@ app.post('/api/pre-alerta/import', async (req, res) => {
     await client.query('ROLLBACK');
     console.error('Error importing pre-alerta data:', err);
     res.status(500).json({ error: 'Failed to import data into database.' });
+  } finally {
+    client.release();
+  }
+});
+
+// ============================================================
+// Pure-Node XLSX / CSV Parser & MinIO Pre-Alerta Repair Helpers
+// ============================================================
+function decodeXmlEntities(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)));
+}
+
+function extractZipEntries(buf) {
+  // Locate End of Central Directory (EOCD) signature 0x06054b50
+  const minOffset = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error('Invalid XLSX/ZIP archive: EOCD not found.');
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  const entries = new Map();
+  let offset = cdOffset;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (offset + 46 > buf.length || buf.readUInt32LE(offset) !== 0x02014b50) break;
+    const compressionMethod = buf.readUInt16LE(offset + 10);
+    const compressedSize = buf.readUInt32LE(offset + 20);
+    const fileNameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localHeaderOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.slice(offset + 46, offset + 46 + fileNameLen).toString('utf8');
+    offset += 46 + fileNameLen + extraLen + commentLen;
+
+    entries.set(name, { compressionMethod, compressedSize, localHeaderOffset });
+  }
+
+  return {
+    getText(entryName) {
+      const meta = entries.get(entryName);
+      if (!meta) return null;
+      const lho = meta.localHeaderOffset;
+      if (lho + 30 > buf.length || buf.readUInt32LE(lho) !== 0x04034b50) return null;
+      const localNameLen = buf.readUInt16LE(lho + 26);
+      const localExtraLen = buf.readUInt16LE(lho + 28);
+      const dataStart = lho + 30 + localNameLen + localExtraLen;
+      const compressed = buf.slice(dataStart, dataStart + meta.compressedSize);
+      if (meta.compressionMethod === 0) return compressed.toString('utf8');
+      if (meta.compressionMethod === 8) return zlib.inflateRawSync(compressed).toString('utf8');
+      throw new Error(`Unsupported ZIP compression method: ${meta.compressionMethod}`);
+    }
+  };
+}
+
+function xlsxColToIndex(colLetters) {
+  let idx = 0;
+  for (let i = 0; i < colLetters.length; i++) {
+    idx = idx * 26 + (colLetters.charCodeAt(i) - 64);
+  }
+  return idx - 1;
+}
+
+function parseXlsxFirstSheetRows(buf) {
+  const zip = extractZipEntries(buf);
+
+  // 1. Parse sharedStrings.xml if present
+  const sharedStrings = [];
+  const ssXml = zip.getText('xl/sharedStrings.xml');
+  if (ssXml) {
+    const siRegex = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+    const tRegex = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+    let siMatch;
+    while ((siMatch = siRegex.exec(ssXml)) !== null) {
+      const siBody = siMatch[1];
+      let text = '';
+      tRegex.lastIndex = 0;
+      let tMatch;
+      while ((tMatch = tRegex.exec(siBody)) !== null) {
+        text += decodeXmlEntities(tMatch[1]);
+      }
+      sharedStrings.push(text);
+    }
+  }
+
+  // 2. Resolve first worksheet path
+  let sheetPath = 'xl/worksheets/sheet1.xml';
+  const wbXml = zip.getText('xl/workbook.xml');
+  const relsXml = zip.getText('xl/_rels/workbook.xml.rels');
+  if (wbXml && relsXml) {
+    const firstSheetMatch = wbXml.match(/<sheet\b[^>]*r:id="([^"]+)"/);
+    if (firstSheetMatch) {
+      const rid = firstSheetMatch[1];
+      const relRegex = /<Relationship\b[^>]*>/g;
+      let relTag;
+      while ((relTag = relRegex.exec(relsXml)) !== null) {
+        const idM = relTag[0].match(/\bId="([^"]+)"/);
+        const targetM = relTag[0].match(/\bTarget="([^"]+)"/);
+        if (idM && targetM && idM[1] === rid) {
+          let target = targetM[1].replace(/^\/+/, '');
+          if (!target.startsWith('xl/')) target = 'xl/' + target;
+          sheetPath = target;
+          break;
+        }
+      }
+    }
+  }
+
+  const sheetXml = zip.getText(sheetPath) || zip.getText('xl/worksheets/sheet1.xml');
+  if (!sheetXml) throw new Error(`Worksheet not found in XLSX (${sheetPath}).`);
+
+  // 3. Parse rows and cells
+  const rawRows = [];
+  const rowRegex = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
+  const cellRegex = /<c\b([^>]*)(?:\/>|>([\s\S]*?)<\/c>)/g;
+  let rowMatch;
+
+  while ((rowMatch = rowRegex.exec(sheetXml)) !== null) {
+    const rowBody = rowMatch[1];
+    const rowCells = new Map();
+    let maxCol = -1;
+    cellRegex.lastIndex = 0;
+    let cellMatch;
+
+    while ((cellMatch = cellRegex.exec(rowBody)) !== null) {
+      const attrs = cellMatch[1];
+      const body = cellMatch[2] || '';
+      const refM = attrs.match(/\br="([A-Z]+)\d+"/);
+      if (!refM) continue;
+      const colIdx = xlsxColToIndex(refM[1]);
+      if (colIdx > maxCol) maxCol = colIdx;
+
+      const typeM = attrs.match(/\bt="([^"]+)"/);
+      const cellType = typeM ? typeM[1] : '';
+      let val = '';
+
+      if (cellType === 's') {
+        const vM = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+        if (vM) {
+          const sIdx = parseInt(vM[1], 10);
+          if (!Number.isNaN(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length) {
+            val = sharedStrings[sIdx];
+          }
+        }
+      } else if (cellType === 'inlineStr') {
+        const tRegex = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+        let tm;
+        while ((tm = tRegex.exec(body)) !== null) {
+          val += decodeXmlEntities(tm[1]);
+        }
+      } else {
+        const vM = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+        if (vM) val = decodeXmlEntities(vM[1]);
+      }
+
+      if (val !== '') {
+        rowCells.set(colIdx, val);
+      }
+    }
+
+    if (rowCells.size > 0) {
+      rawRows.push({ cells: rowCells, maxCol });
+    }
+  }
+
+  if (rawRows.length === 0) return { headers: [], rows: [] };
+
+  const headerRow = rawRows[0];
+  const headers = [];
+  const headerByCol = new Map();
+  for (let c = 0; c <= headerRow.maxCol; c++) {
+    const h = String(headerRow.cells.get(c) || '').trim();
+    if (h) {
+      headerByCol.set(c, h);
+      headers.push(h);
+    }
+  }
+
+  const rows = [];
+  for (let r = 1; r < rawRows.length; r++) {
+    const obj = {};
+    for (const [colIdx, hName] of headerByCol.entries()) {
+      obj[hName] = rawRows[r].cells.get(colIdx) || '';
+    }
+    rows.push(obj);
+  }
+
+  return { headers, rows };
+}
+
+function parseCsvBuffer(buf) {
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+  const lines = text.split(/\r?\n/).filter(l => l.trim() !== '');
+  if (lines.length === 0) return { headers: [], rows: [] };
+
+  const firstLine = lines[0];
+  const sep = (firstLine.split(';').length > firstLine.split(',').length) ? ';' : ',';
+  const splitCsvLine = (line) => {
+    const out = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuotes = !inQuotes;
+      } else if (ch === sep && !inQuotes) {
+        out.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur.trim());
+    return out;
+  };
+
+  const headers = splitCsvLine(firstLine).filter(Boolean);
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i]);
+    const obj = {};
+    headers.forEach((h, idx) => { obj[h] = cols[idx] || ''; });
+    rows.push(obj);
+  }
+  return { headers, rows };
+}
+
+function cleanPreAlertaHeaderKey(k) {
+  return String(k || '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+}
+
+function detectServerPreAlertaColumns(headers, rows) {
+  const findByPriority = (matchers) => {
+    for (const fn of matchers) {
+      const found = headers.find(k => fn(cleanPreAlertaHeaderKey(k)));
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const serialKey = findByPriority([
+    ck => ck === 'SERIAL',
+    ck => ck === 'SERIAL NUMBER' || ck === 'SERIAL_NUMBER' || ck === 'NUMERO DE SERIE' || ck === 'N SERIE' || ck === 'SERIE' || ck === 'SN'
+  ]);
+
+  const codKey = findByPriority([
+    ck => ck === 'CODIGO',
+    ck => ck === 'TM',
+    ck => ck === 'COD',
+    ck => ck.startsWith('CODIGO') || ck.startsWith('COD_') || ck.startsWith('COD ') || ck.startsWith('COD.'),
+    ck => ck === 'SKU' || ck === 'SAP' || ck === 'MATERIAL'
+  ]);
+
+  const descKey = findByPriority([
+    ck => ck.includes('DESCRI'),
+    ck => ck.includes('DENOMINA'),
+    ck => ck === 'DESC' || ck.startsWith('DESC ') || ck.startsWith('DESC.') || ck.startsWith('DESC_'),
+    ck => ck === 'PRODUTO' || ck === 'EQUIPAMENTO'
+  ]);
+
+  let fabKey = findByPriority([
+    ck => ck.includes('FABRI'),
+    ck => ck === 'MARCA' || ck === 'FORNECEDOR' || ck === 'VENDOR' || ck === 'MANUFACTURER'
+  ]);
+
+  // Safe fallback for legacy sheets where manufacturer column was mislabeled (e.g. "NF" in LOTE 10 containing "SAGEMCOM", "ZTE", etc.)
+  let fabInferred = false;
+  if (!fabKey) {
+    const used = new Set([serialKey, codKey, descKey].filter(Boolean));
+    const remaining = headers.filter(h => !used.has(h));
+    const sampleRows = rows.slice(0, 200);
+    for (const col of remaining) {
+      const nonEmpty = sampleRows.map(r => String(r[col] || '').trim()).filter(Boolean);
+      if (nonEmpty.length === 0) continue;
+      // Manufacturer names are alphabetic text (letters/spaces/hyphens, no digits, reasonable length)
+      const alphaCount = nonEmpty.filter(v => /^[A-Za-zÀ-ÿ\s.&-]{2,40}$/.test(v) && /[A-Za-z]/.test(v)).length;
+      if (alphaCount / nonEmpty.length >= 0.8) {
+        fabKey = col;
+        fabInferred = true;
+        break;
+      }
+    }
+  }
+
+  return { serialKey, codKey, descKey, fabKey, fabInferred };
+}
+
+function readStreamToBuffer(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', chunk => chunks.push(chunk));
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+}
+
+// Admin: List all Pre-Alerta spreadsheets stored in MinIO
+app.get('/api/admin/pre-alerta/minio-files', async (req, res) => {
+  try {
+    if (!MINIO_ACCESS_KEY || !MINIO_SECRET_KEY) {
+      return res.status(400).json({ success: false, error: 'Credenciais do MinIO não configuradas no servidor.' });
+    }
+    const files = [];
+    const stream = minioClient.listObjectsV2(MINIO_BUCKET, '', true);
+    for await (const obj of stream) {
+      if (!obj || !obj.name) continue;
+      const lower = obj.name.toLowerCase();
+      if (lower.endsWith('.xlsx') || lower.endsWith('.csv')) {
+        files.push({
+          name: obj.name,
+          size: obj.size || 0,
+          lastModified: obj.lastModified
+        });
+      }
+    }
+    // Sort oldest to newest so later uploads naturally refine older ones without overwriting with blanks
+    files.sort((a, b) => new Date(a.lastModified) - new Date(b.lastModified));
+    res.json({ success: true, bucket: MINIO_BUCKET, files });
+  } catch (err) {
+    console.error('Error listing MinIO pre-alerta files:', err);
+    res.status(500).json({ success: false, error: 'Erro ao listar arquivos no MinIO: ' + err.message });
+  }
+});
+
+// Admin: Reprocess a single Pre-Alerta spreadsheet from MinIO into pre_alertas
+app.post('/api/admin/pre-alerta/reprocess-minio-file', async (req, res) => {
+  const { objectName, usuario } = req.body || {};
+  if (!objectName) return res.status(400).json({ success: false, error: 'Informe o nome do arquivo (objectName).' });
+
+  const client = await pool.connect();
+  try {
+    const objStream = await minioClient.getObject(MINIO_BUCKET, objectName);
+    const buf = await readStreamToBuffer(objStream);
+
+    const lower = objectName.toLowerCase();
+    const parsed = lower.endsWith('.csv') ? parseCsvBuffer(buf) : parseXlsxFirstSheetRows(buf);
+    const { headers, rows } = parsed;
+
+    if (!rows || rows.length === 0) {
+      return res.json({ success: true, objectName, totalRows: 0, withCod: 0, withDesc: 0, withFab: 0, skipped: true });
+    }
+
+    const mapped = detectServerPreAlertaColumns(headers, rows);
+    if (!mapped.serialKey) {
+      return res.json({
+        success: true,
+        objectName,
+        totalRows: 0,
+        withCod: 0,
+        withDesc: 0,
+        withFab: 0,
+        skipped: true,
+        reason: 'Coluna SERIAL não encontrada',
+        headers
+      });
+    }
+
+    // Deduplicate serials within the file, merging non-empty fields
+    const dedupMap = new Map();
+    for (const row of rows) {
+      const cleanSerial = sanitizeDataCode(row[mapped.serialKey]);
+      if (!cleanSerial) continue;
+      const codigo = mapped.codKey ? String(row[mapped.codKey] || '').trim().replace(/[^A-Za-z0-9\s-]/g, '').toUpperCase() : '';
+      const descricao = mapped.descKey ? String(row[mapped.descKey] || '').trim() : '';
+      const fabricante = mapped.fabKey ? String(row[mapped.fabKey] || '').trim() : '';
+
+      const existing = dedupMap.get(cleanSerial);
+      if (existing) {
+        if (codigo) existing.codigo = codigo;
+        if (descricao) existing.descricao = descricao;
+        if (fabricante) existing.fabricante = fabricante;
+      } else {
+        dedupMap.set(cleanSerial, { serial: cleanSerial, codigo, descricao, fabricante });
+      }
+    }
+
+    const items = Array.from(dedupMap.values());
+    let withCod = 0, withDesc = 0, withFab = 0;
+    for (const it of items) {
+      if (it.codigo) withCod++;
+      if (it.descricao) withDesc++;
+      if (it.fabricante) withFab++;
+    }
+
+    await client.query('BEGIN');
+    const chunkSize = 2000;
+    for (let i = 0; i < items.length; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize);
+      const serials = chunk.map(x => x.serial);
+      const codigos = chunk.map(x => x.codigo);
+      const descricoes = chunk.map(x => x.descricao);
+      const fabricantes = chunk.map(x => x.fabricante);
+
+      await client.query(
+        `INSERT INTO pre_alertas (serial, codigo, descricao, fabricante)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+         ON CONFLICT (serial) DO UPDATE SET
+           codigo = COALESCE(NULLIF(TRIM(EXCLUDED.codigo), ''), pre_alertas.codigo),
+           descricao = COALESCE(NULLIF(TRIM(EXCLUDED.descricao), ''), pre_alertas.descricao),
+           fabricante = COALESCE(NULLIF(TRIM(EXCLUDED.fabricante), ''), pre_alertas.fabricante)`,
+        [serials, codigos, descricoes, fabricantes]
+      );
+    }
+    await client.query('COMMIT');
+
+    console.log(`[Admin Repair] ${usuario || 'ADMIN'} reprocessou ${objectName}: ${items.length} seriais (cod=${withCod}, desc=${withDesc}, fab=${withFab}, fabInferred=${mapped.fabInferred})`);
+    res.json({
+      success: true,
+      objectName,
+      totalRows: items.length,
+      withCod,
+      withDesc,
+      withFab,
+      mappedColumns: mapped
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(`Error reprocessing MinIO file ${objectName}:`, err);
+    res.status(500).json({ success: false, error: `Erro ao reprocessar ${objectName}: ${err.message}` });
+  } finally {
+    client.release();
+  }
+});
+
+// Admin: Backfill missing codigo, descricao, fabricante in recebimentos (and fabricante in pintura tables) from pre_alertas
+app.post('/api/admin/pre-alerta/backfill-recebimentos', async (req, res) => {
+  const { usuario } = req.body || {};
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Update recebimentos matching by matched_value
+    const r1 = await client.query(`
+      UPDATE recebimentos r
+      SET
+        codigo = COALESCE(NULLIF(TRIM(r.codigo), ''), NULLIF(TRIM(pa.codigo), ''), r.codigo),
+        descricao = COALESCE(NULLIF(TRIM(r.descricao), ''), NULLIF(TRIM(pa.descricao), ''), r.descricao),
+        fabricante = COALESCE(NULLIF(TRIM(r.fabricante), ''), NULLIF(TRIM(pa.fabricante), ''), r.fabricante)
+      FROM pre_alertas pa
+      WHERE r.no_pre_alerta = true
+        AND r.matched_value IS NOT NULL
+        AND TRIM(r.matched_value) != ''
+        AND pa.serial = TRIM(r.matched_value)
+        AND (
+          (COALESCE(TRIM(r.codigo), '') = '' AND COALESCE(TRIM(pa.codigo), '') != '')
+          OR (COALESCE(TRIM(r.descricao), '') = '' AND COALESCE(TRIM(pa.descricao), '') != '')
+          OR (COALESCE(TRIM(r.fabricante), '') = '' AND COALESCE(TRIM(pa.fabricante), '') != '')
+        )
+    `);
+
+    // 2. Fallback update matching by serial_number, gpon_id, or mac for any remaining incomplete rows
+    const r2 = await client.query(`
+      UPDATE recebimentos r
+      SET
+        codigo = COALESCE(NULLIF(TRIM(r.codigo), ''), NULLIF(TRIM(pa.codigo), ''), r.codigo),
+        descricao = COALESCE(NULLIF(TRIM(r.descricao), ''), NULLIF(TRIM(pa.descricao), ''), r.descricao),
+        fabricante = COALESCE(NULLIF(TRIM(r.fabricante), ''), NULLIF(TRIM(pa.fabricante), ''), r.fabricante)
+      FROM pre_alertas pa
+      WHERE r.no_pre_alerta = true
+        AND (
+          (COALESCE(TRIM(r.codigo), '') = '' AND COALESCE(TRIM(pa.codigo), '') != '')
+          OR (COALESCE(TRIM(r.descricao), '') = '' AND COALESCE(TRIM(pa.descricao), '') != '')
+          OR (COALESCE(TRIM(r.fabricante), '') = '' AND COALESCE(TRIM(pa.fabricante), '') != '')
+        )
+        AND (
+          (r.serial_number IS NOT NULL AND pa.serial = r.serial_number)
+          OR (r.gpon_id IS NOT NULL AND pa.serial = r.gpon_id)
+          OR (r.mac IS NOT NULL AND pa.serial = r.mac)
+        )
+    `);
+
+    // 3. Also complete missing fabricante in pallet_pintura_itens and retorno_pintura_itens from recebimentos
+    const rPintura = await client.query(`
+      UPDATE pallet_pintura_itens ppi
+      SET fabricante = r.fabricante
+      FROM recebimentos r
+      WHERE (COALESCE(TRIM(ppi.fabricante), '') = '' OR UPPER(TRIM(ppi.fabricante)) = 'NÃO INFORMADO')
+        AND COALESCE(TRIM(r.fabricante), '') != ''
+        AND UPPER(TRIM(r.fabricante)) != 'NÃO INFORMADO'
+        AND ppi.serial_number IS NOT NULL
+        AND ppi.serial_number = r.serial_number
+    `);
+
+    const rRetorno = await client.query(`
+      UPDATE retorno_pintura_itens rpi
+      SET fabricante = r.fabricante
+      FROM recebimentos r
+      WHERE (COALESCE(TRIM(rpi.fabricante), '') = '' OR UPPER(TRIM(rpi.fabricante)) = 'NÃO INFORMADO')
+        AND COALESCE(TRIM(r.fabricante), '') != ''
+        AND UPPER(TRIM(r.fabricante)) != 'NÃO INFORMADO'
+        AND rpi.serial_number IS NOT NULL
+        AND rpi.serial_number = r.serial_number
+    `);
+
+    const statsRes = await client.query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE COALESCE(TRIM(codigo), '') = '')::int AS sem_codigo,
+        COUNT(*) FILTER (WHERE COALESCE(TRIM(descricao), '') = '')::int AS sem_descricao,
+        COUNT(*) FILTER (WHERE COALESCE(TRIM(fabricante), '') = '')::int AS sem_fabricante
+      FROM pre_alertas
+    `);
+
+    await client.query('COMMIT');
+
+    const recebimentosAtualizados = (r1.rowCount || 0) + (r2.rowCount || 0);
+    const pinturaAtualizados = rPintura.rowCount || 0;
+    const retornoAtualizados = rRetorno.rowCount || 0;
+    console.log(`[Admin Repair] ${usuario || 'ADMIN'} backfill concluído: recebimentos=${recebimentosAtualizados}, pintura=${pinturaAtualizados}, retorno=${retornoAtualizados}`);
+
+    res.json({
+      success: true,
+      recebimentosAtualizados,
+      pinturaAtualizados,
+      retornoAtualizados,
+      preAlertaStats: statsRes.rows[0]
+    });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Error backfilling recebimentos from pre_alertas:', err);
+    res.status(500).json({ success: false, error: 'Erro ao atualizar recebimentos: ' + err.message });
   } finally {
     client.release();
   }
@@ -917,13 +1453,19 @@ app.get('/api/recebimentos/report', async (req, res) => {
   try {
     let query = `
       SELECT r.*,
-             pa.fabricante AS pa_fabricante,
-             pa.codigo AS pa_codigo,
-             pa.descricao AS pa_descricao
+             COALESCE(NULLIF(TRIM(pa1.fabricante), ''), NULLIF(TRIM(pa2.fabricante), ''), NULLIF(TRIM(pa3.fabricante), '')) AS pa_fabricante,
+             COALESCE(NULLIF(TRIM(pa1.codigo), ''), NULLIF(TRIM(pa2.codigo), ''), NULLIF(TRIM(pa3.codigo), '')) AS pa_codigo,
+             COALESCE(NULLIF(TRIM(pa1.descricao), ''), NULLIF(TRIM(pa2.descricao), ''), NULLIF(TRIM(pa3.descricao), '')) AS pa_descricao
       FROM recebimentos r
-      LEFT JOIN pre_alertas pa
+      LEFT JOIN pre_alertas pa1
         ON r.no_pre_alerta = true
-       AND pa.serial = COALESCE(NULLIF(TRIM(r.matched_value), ''), r.serial_number)
+       AND pa1.serial = NULLIF(TRIM(r.matched_value), '')
+      LEFT JOIN pre_alertas pa2
+        ON r.no_pre_alerta = true
+       AND pa2.serial = NULLIF(TRIM(r.serial_number), '')
+      LEFT JOIN pre_alertas pa3
+        ON r.no_pre_alerta = true
+       AND pa3.serial = NULLIF(TRIM(r.gpon_id), '')
       WHERE 1=1
     `;
     const params = [];
@@ -1957,7 +2499,7 @@ const DEFAULT_MODELS_SEED = [
 
 // App Version Check for Auto-Update
 app.get('/api/version', (req, res) => {
-  res.json({ version: 'v1.6.2' });
+  res.json({ version: 'v1.6.3' });
 });
 
 // GET all models from Postgres

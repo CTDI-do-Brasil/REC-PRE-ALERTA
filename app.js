@@ -1,4 +1,4 @@
-const CURRENT_APP_VERSION = 'v1.6.2';
+const CURRENT_APP_VERSION = 'v1.6.3';
 
 function startVersionPolling() {
     setInterval(async () => {
@@ -905,6 +905,133 @@ function setupAdminListeners() {
     setupSyncButton('btn-sync-f6600p', 'sync-f6600p-status', '/api/admin/sync-f6600p', 'ZXHN F6600P');
     setupSyncButton('btn-sync-np7287', 'sync-np7287-status', '/api/admin/sync-np7287', 'NP7287');
     setupSyncButton('btn-sync-hg8145', 'sync-hg8145-status', '/api/admin/sync-hg8145', 'HG8145X6-10');
+
+    const btnRepairPreAlerta = document.getElementById('btn-repair-prealerta-minio');
+    if (btnRepairPreAlerta) {
+        btnRepairPreAlerta.addEventListener('click', async () => {
+            const confirmed = confirm(
+                'Deseja reprocessar automaticamente todas as planilhas de Pré-Alerta salvas no MinIO?\n\n' +
+                'Esta operação irá:\n' +
+                '1. Ler todas as planilhas do MinIO corrigindo colunas como TM, DENOMINAÇÃO e Fabricante.\n' +
+                '2. Completar a base de Pré-Alerta sem apagar nenhum dado já preenchido.\n' +
+                '3. Preencher automaticamente Código, Descrição e Fabricante vazios nos recebimentos e relatórios já registrados.\n\n' +
+                'Clique em OK para iniciar.'
+            );
+            if (!confirmed) return;
+
+            btnRepairPreAlerta.disabled = true;
+            const originalHtml = btnRepairPreAlerta.innerHTML;
+            btnRepairPreAlerta.innerHTML = '<span>Reparando... Aguarde</span>';
+
+            const statusEl = document.getElementById('repair-prealerta-status');
+            if (statusEl) {
+                statusEl.style.display = 'block';
+                statusEl.style.color = '#c4b5fd';
+                statusEl.textContent = '⏳ Listando planilhas de Pré-Alerta no MinIO...';
+            }
+
+            try {
+                const baseUrl = SERVER_URL.replace(/\/$/, '');
+                const listRes = await fetch(`${baseUrl}/api/admin/pre-alerta/minio-files`);
+                const listData = await listRes.json();
+                if (!listRes.ok || !listData.success) {
+                    throw new Error(listData.error || 'Falha ao listar arquivos no MinIO.');
+                }
+
+                const files = listData.files || [];
+                if (files.length === 0) {
+                    if (statusEl) {
+                        statusEl.style.color = '#fbbf24';
+                        statusEl.textContent = '⚠️ Nenhuma planilha de Pré-Alerta encontrada no MinIO.';
+                    }
+                    alert('Nenhuma planilha encontrada no MinIO.');
+                    return;
+                }
+
+                let processedFiles = 0;
+                let totalSeriais = 0;
+                const failedFiles = [];
+
+                for (let i = 0; i < files.length; i++) {
+                    const f = files[i];
+                    const shortName = f.name.replace(/^\d+__/, '');
+                    if (statusEl) {
+                        statusEl.textContent = `⏳ Reprocessando arquivo ${i + 1} de ${files.length}: ${shortName}...`;
+                    }
+
+                    const procRes = await fetch(`${baseUrl}/api/admin/pre-alerta/reprocess-minio-file`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            objectName: f.name,
+                            usuario: currentUser ? currentUser.username : 'ADMIN'
+                        })
+                    });
+                    const procData = await procRes.json().catch(() => ({}));
+                    if (!procRes.ok || !procData.success) {
+                        failedFiles.push(`${shortName} (${procData.error || 'erro'})`);
+                    } else {
+                        processedFiles++;
+                        totalSeriais += (procData.totalRows || 0);
+                    }
+                }
+
+                if (statusEl) {
+                    statusEl.textContent = '⏳ Atualizando relatórios e recebimentos antigos com os dados completos...';
+                }
+
+                const backfillRes = await fetch(`${baseUrl}/api/admin/pre-alerta/backfill-recebimentos`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ usuario: currentUser ? currentUser.username : 'ADMIN' })
+                });
+                const backfillData = await backfillRes.json();
+                if (!backfillRes.ok || !backfillData.success) {
+                    throw new Error(backfillData.error || 'Falha ao atualizar recebimentos antigos.');
+                }
+
+                await loadPreAlertaCache();
+
+                const stats = backfillData.preAlertaStats || {};
+                const recAtualizados = backfillData.recebimentosAtualizados || 0;
+                const pinAtualizados = (backfillData.pinturaAtualizados || 0) + (backfillData.retornoAtualizados || 0);
+
+                if (statusEl) {
+                    statusEl.style.color = '#34d399';
+                    statusEl.innerHTML =
+                        `<strong>✅ Reparo Concluído!</strong> ${processedFiles}/${files.length} planilhas reprocessadas | ` +
+                        `Recebimentos completados: <strong>${recAtualizados}</strong>` +
+                        (pinAtualizados > 0 ? ` | Pintura/Retorno: ${pinAtualizados}` : '') +
+                        `<br><span style="color: var(--text-secondary);">Base Pré-Alerta atual: ${stats.total || 0} seriais (sem código: ${stats.sem_codigo || 0}, sem descrição: ${stats.sem_descricao || 0}, sem fabricante: ${stats.sem_fabricante || 0})</span>`;
+                }
+
+                let summary =
+                    `✅ Reparo concluído com sucesso!\n\n` +
+                    `• Planilhas reprocessadas do MinIO: ${processedFiles} de ${files.length}\n` +
+                    `• Linhas lidas: ${totalSeriais}\n` +
+                    `• Recebimentos/Relatórios completados: ${recAtualizados}\n` +
+                    `• Base Pré-Alerta atual: ${stats.total || 0} seriais\n` +
+                    `  - Sem Código: ${stats.sem_codigo || 0}\n` +
+                    `  - Sem Descrição: ${stats.sem_descricao || 0}\n` +
+                    `  - Sem Fabricante: ${stats.sem_fabricante || 0}`;
+
+                if (failedFiles.length > 0) {
+                    summary += `\n\n⚠️ Arquivos com falha (${failedFiles.length}):\n• ` + failedFiles.join('\n• ');
+                }
+                alert(summary);
+            } catch (err) {
+                console.error('Erro ao reparar pré-alerta via MinIO:', err);
+                if (statusEl) {
+                    statusEl.style.color = '#f87171';
+                    statusEl.textContent = `❌ Falha: ${err.message}`;
+                }
+                alert(`Erro no reparo do Pré-Alerta: ${err.message}`);
+            } finally {
+                btnRepairPreAlerta.disabled = false;
+                btnRepairPreAlerta.innerHTML = originalHtml;
+            }
+        });
+    }
 
     document.getElementById('btn-novo-usuario').addEventListener('click', () => {
         document.getElementById('modal-usuario-title').textContent = 'Cadastrar Usuario';
