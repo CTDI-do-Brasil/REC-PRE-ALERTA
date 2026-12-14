@@ -132,6 +132,7 @@ function applyAccessLevel(user) {
     const navConsulta = document.querySelector('li[data-tab="consulta"]');
     const btnEditModelo = document.getElementById('btn-edit-modelo');
     const btnNovoModelo = document.getElementById('btn-novo-modelo');
+    const cardAdminMarcarExpedida = document.getElementById('card-admin-marcar-expedida');
     
     if (navConsulta) navConsulta.style.display = '';
 
@@ -142,6 +143,7 @@ function applyAccessLevel(user) {
         if (navRelatorios) navRelatorios.style.display = '';
         if (btnEditModelo) btnEditModelo.style.display = '';
         if (btnNovoModelo) btnNovoModelo.style.display = '';
+        if (cardAdminMarcarExpedida) cardAdminMarcarExpedida.style.display = '';
     } else {
         if (navAdmin) navAdmin.style.display = 'none';
         if (navExpedicaoTim) navExpedicaoTim.style.display = 'none';
@@ -149,6 +151,7 @@ function applyAccessLevel(user) {
         if (navRelatorios) navRelatorios.style.display = 'none';
         if (btnEditModelo) btnEditModelo.style.display = 'none';
         if (btnNovoModelo) btnNovoModelo.style.display = 'none';
+        if (cardAdminMarcarExpedida) cardAdminMarcarExpedida.style.display = 'none';
     }
 
     const activeTab = document.querySelector('.tab-content.active');
@@ -1029,6 +1032,177 @@ function setupAdminListeners() {
             } finally {
                 btnRepairPreAlerta.disabled = false;
                 btnRepairPreAlerta.innerHTML = originalHtml;
+            }
+        });
+    }
+
+    // Alterar Status de Unidades para Expedida (Somente Admin)
+    const textareaAdminExpedir = document.getElementById('admin-expedir-codigos');
+    const contadorAdminExpedir = document.getElementById('admin-expedir-contador');
+    const inputAdminExpedirLote = document.getElementById('admin-expedir-lote');
+    const btnAdminMarcarExpedida = document.getElementById('btn-admin-marcar-expedida');
+    const btnAdminExpedirLimpar = document.getElementById('btn-admin-expedir-limpar');
+    const resultadoAdminExpedir = document.getElementById('admin-expedir-resultado');
+
+    const parseAdminExpedirCodes = (text) => {
+        if (!text) return [];
+        const tokens = String(text)
+            .split(/[\r\n,;\t\s]+/)
+            .map(s => s.trim().toUpperCase())
+            .filter(Boolean);
+        const seen = new Set();
+        const unique = [];
+        for (const t of tokens) {
+            const clean = t.replace(/[^A-Z0-9]/g, '');
+            if (!clean || seen.has(clean)) continue;
+            seen.add(clean);
+            unique.push(t);
+        }
+        return unique;
+    };
+
+    const updateAdminExpedirCounter = () => {
+        if (!textareaAdminExpedir || !contadorAdminExpedir) return;
+        const count = parseAdminExpedirCodes(textareaAdminExpedir.value).length;
+        contadorAdminExpedir.textContent = `${count} código${count === 1 ? '' : 's'}`;
+    };
+
+    if (textareaAdminExpedir) {
+        textareaAdminExpedir.addEventListener('input', updateAdminExpedirCounter);
+    }
+
+    if (btnAdminExpedirLimpar) {
+        btnAdminExpedirLimpar.addEventListener('click', () => {
+            if (textareaAdminExpedir) textareaAdminExpedir.value = '';
+            if (inputAdminExpedirLote) inputAdminExpedirLote.value = '';
+            if (resultadoAdminExpedir) {
+                resultadoAdminExpedir.innerHTML = '';
+                resultadoAdminExpedir.classList.add('hidden');
+            }
+            updateAdminExpedirCounter();
+            if (textareaAdminExpedir) textareaAdminExpedir.focus();
+        });
+    }
+
+    if (btnAdminMarcarExpedida) {
+        btnAdminMarcarExpedida.addEventListener('click', async () => {
+            if (!currentUser || currentUser.level !== 'admin') {
+                alert('Acesso negado: esta ação é permitida apenas para Administradores.');
+                return;
+            }
+
+            const codigos = parseAdminExpedirCodes(textareaAdminExpedir ? textareaAdminExpedir.value : '');
+            if (codigos.length === 0) {
+                alert('Informe ao menos um código (Serial, GPON ID ou MAC) na caixa de texto.');
+                if (textareaAdminExpedir) textareaAdminExpedir.focus();
+                return;
+            }
+
+            const checkboxes = Array.from(document.querySelectorAll('.chk-admin-expedir-status:checked'));
+            const allowedStatuses = checkboxes.map(cb => cb.value);
+            const allowedLabels = checkboxes.map(cb => cb.parentElement ? cb.parentElement.textContent.trim() : cb.value);
+
+            if (allowedStatuses.length === 0) {
+                alert('Selecione ao menos um status de origem nas caixas de seleção.');
+                return;
+            }
+
+            const loteVal = inputAdminExpedirLote ? inputAdminExpedirLote.value.trim() : '';
+            const lotePreview = loteVal || `Alteração Manual (${currentUser.username})`;
+
+            const confirmMsg =
+                `Confirma a alteração de status para EXPEDIDA?\n\n` +
+                `• Códigos informados: ${codigos.length}\n` +
+                `• Status de origem permitidos: ${allowedLabels.join(', ')}\n` +
+                `• Lote / Observação: ${lotePreview}\n\n` +
+                `Unidades com outros status serão ignoradas.`;
+
+            if (!confirm(confirmMsg)) return;
+
+            btnAdminMarcarExpedida.disabled = true;
+            const originalHtml = btnAdminMarcarExpedida.innerHTML;
+            btnAdminMarcarExpedida.innerHTML = '<span>Processando...</span>';
+
+            if (resultadoAdminExpedir) {
+                resultadoAdminExpedir.classList.remove('hidden');
+                resultadoAdminExpedir.innerHTML = '<span style="color: #93c5fd;">⏳ Atualizando status das unidades no servidor...</span>';
+            }
+
+            try {
+                const res = await fetch(`${SERVER_URL.replace(/\/$/, '')}/api/admin/recebimentos/marcar-expedida`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        codigos,
+                        usuario: currentUser.username,
+                        allowedStatuses,
+                        lote_expedicao: loteVal
+                    })
+                });
+                const data = await res.json().catch(() => ({}));
+
+                if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Erro ao atualizar status das unidades.');
+                }
+
+                if (resultadoAdminExpedir) {
+                    let html = `
+                        <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;">
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(16, 185, 129, 0.18); border: 1px solid rgba(16, 185, 129, 0.45); color: #34d399; font-weight: 600;">
+                                ✅ Alteradas para Expedida: ${data.updatedCount || 0}
+                            </span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(59, 130, 246, 0.16); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd; font-weight: 600;">
+                                ℹ️ Já estavam Expedidas: ${data.alreadyExpedidaCount || 0}
+                            </span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.45); color: #fbbf24; font-weight: 600;">
+                                ⚠️ Ignoradas (outro status): ${data.skippedByStatusCount || 0}
+                            </span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.45); color: #f87171; font-weight: 600;">
+                                ❌ Não encontradas: ${data.notFoundCount || 0}
+                            </span>
+                        </div>
+                        <div style="font-size: 0.82rem; color: var(--text-secondary); margin-bottom: 6px;">
+                            Registro aplicado em Lote/Origem: <strong style="color: var(--text-primary);">${escapeHtml(data.loteExpedicao || '')}</strong>
+                        </div>
+                    `;
+
+                    if (Array.isArray(data.skippedByStatus) && data.skippedByStatus.length > 0) {
+                        const list = data.skippedByStatus
+                            .map(i => `${escapeHtml(i.codigo)} (status atual: <strong>${escapeHtml(i.statusAtual)}</strong>)`)
+                            .join(', ');
+                        html += `<div style="margin-top: 8px; color: #fbbf24; font-size: 0.84rem; max-height: 120px; overflow-y: auto;"><strong>Ignoradas por status:</strong> ${list}</div>`;
+                    }
+
+                    if (Array.isArray(data.alreadyExpedida) && data.alreadyExpedida.length > 0) {
+                        const list = data.alreadyExpedida
+                            .map(i => `${escapeHtml(i.codigo)}${i.lote ? ' (' + escapeHtml(i.lote) + ')' : ''}`)
+                            .join(', ');
+                        html += `<div style="margin-top: 8px; color: #93c5fd; font-size: 0.84rem; max-height: 100px; overflow-y: auto;"><strong>Já Expedidas:</strong> ${list}</div>`;
+                    }
+
+                    if (Array.isArray(data.notFound) && data.notFound.length > 0) {
+                        const list = data.notFound.map(c => escapeHtml(c)).join(', ');
+                        html += `<div style="margin-top: 8px; color: #f87171; font-size: 0.84rem; max-height: 120px; overflow-y: auto;"><strong>Não encontradas na base de Recebimentos:</strong> ${list}</div>`;
+                    }
+
+                    resultadoAdminExpedir.innerHTML = html;
+                    resultadoAdminExpedir.classList.remove('hidden');
+                }
+
+                if (data.updatedCount > 0 && data.skippedByStatusCount === 0 && data.notFoundCount === 0 && data.alreadyExpedidaCount === 0) {
+                    if (textareaAdminExpedir) textareaAdminExpedir.value = '';
+                    updateAdminExpedirCounter();
+                }
+            } catch (err) {
+                console.error('Erro ao marcar unidades como Expedida:', err);
+                if (resultadoAdminExpedir) {
+                    resultadoAdminExpedir.classList.remove('hidden');
+                    resultadoAdminExpedir.innerHTML = `<span style="color: #f87171;">❌ Falha: ${escapeHtml(err.message)}</span>`;
+                }
+                alert(`Erro ao alterar status: ${err.message}`);
+            } finally {
+                btnAdminMarcarExpedida.disabled = false;
+                btnAdminMarcarExpedida.innerHTML = originalHtml;
             }
         });
     }
@@ -4060,6 +4234,9 @@ function renderConsultaResultado(data) {
         if (st.includes('sucata')) {
             badgeStatus.innerHTML = '🗑️ Sucata';
             badgeStatus.classList.add('badge-danger-custom');
+        } else if (st.includes('expedida')) {
+            badgeStatus.innerHTML = `🚚 ${escapeHtml(unit.status_atual)}`;
+            badgeStatus.classList.add('badge-success-custom');
         } else if (st.includes('retorno')) {
             badgeStatus.textContent = unit.status_atual;
             badgeStatus.classList.add('badge-success-custom');

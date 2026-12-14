@@ -1418,6 +1418,192 @@ app.post('/api/recebimentos/converter-sucata', async (req, res) => {
   }
 });
 
+// Bulk update unit status to 'Expedida' (ADMIN ONLY)
+app.post('/api/admin/recebimentos/marcar-expedida', async (req, res) => {
+  const { codigos, usuario, allowedStatuses, lote_expedicao } = req.body || {};
+  const uName = String(usuario || '').trim().toUpperCase();
+
+  if (!uName) {
+    return res.status(401).json({ success: false, code: 'NAO_AUTENTICADO', error: 'Usuário não identificado.' });
+  }
+
+  try {
+    const userRes = await pool.query(
+      'SELECT level FROM usuarios WHERE UPPER(TRIM(username)) = $1',
+      [uName]
+    );
+    const isAdmin = (userRes.rows.length > 0 && userRes.rows[0].level === 'admin') || uName === 'RODRIGO.BARRETO';
+
+    if (!isAdmin) {
+      return res.status(403).json({
+        success: false,
+        code: 'APENAS_ADMIN',
+        error: 'Apenas Administradores podem alterar o status de unidades para Expedida.'
+      });
+    }
+
+    if (!Array.isArray(codigos) || codigos.length === 0) {
+      return res.status(400).json({ success: false, error: 'Informe ao menos um código (Serial, GPON ID ou MAC).' });
+    }
+
+    const allowedList = Array.isArray(allowedStatuses) && allowedStatuses.length > 0
+      ? allowedStatuses.map(s => String(s).trim().toLowerCase())
+      : ['recebida'];
+    const allowedSet = new Set(allowedList);
+
+    // Normalizar e deduplicar códigos informados preservando ordem
+    const uniqueInputs = [];
+    const seenInputClean = new Set();
+    const lookupTermsSet = new Set();
+
+    for (const raw of codigos) {
+      const trimmed = String(raw || '').trim().toUpperCase();
+      if (!trimmed) continue;
+      const clean = trimmed.replace(/[^A-Z0-9]/g, '');
+      if (!clean) continue;
+      if (seenInputClean.has(clean)) continue;
+      seenInputClean.add(clean);
+      uniqueInputs.push({ raw: trimmed, clean });
+      lookupTermsSet.add(trimmed);
+      lookupTermsSet.add(clean);
+    }
+
+    if (uniqueInputs.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nenhum código válido foi informado.' });
+    }
+
+    const lookupTerms = Array.from(lookupTermsSet);
+
+    // Buscar registros mais recentes correspondentes em recebimentos (1 única query)
+    const recRes = await pool.query(
+      `SELECT id, serial_number, gpon_id, mac, modelo, status, data_hora, lote_expedicao
+       FROM recebimentos
+       WHERE (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($1))
+          OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($1))
+          OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($1))
+          OR (mac IS NOT NULL AND mac != '' AND UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = ANY($1))
+       ORDER BY data_hora DESC, id DESC`,
+      [lookupTerms]
+    );
+
+    // Mapear cada identificador para o registro mais recente (primeiro da lista ordenada)
+    const latestByKey = new Map();
+    for (const row of recRes.rows) {
+      const keys = [];
+      if (row.serial_number) {
+        const s = String(row.serial_number).trim().toUpperCase();
+        keys.push(s, s.replace(/[^A-Z0-9]/g, ''));
+      }
+      if (row.gpon_id) {
+        const g = String(row.gpon_id).trim().toUpperCase();
+        keys.push(g, g.replace(/[^A-Z0-9]/g, ''));
+      }
+      if (row.mac) {
+        const m = String(row.mac).trim().toUpperCase();
+        keys.push(m, m.replace(/[^A-Z0-9]/g, ''));
+      }
+      for (const k of keys) {
+        if (k && !latestByKey.has(k)) {
+          latestByKey.set(k, row);
+        }
+      }
+    }
+
+    const idsToUpdate = [];
+    const seenRecIds = new Set();
+    const updated = [];
+    const alreadyExpedida = [];
+    const skippedByStatus = [];
+    const notFound = [];
+    const duplicates = [];
+
+    for (const item of uniqueInputs) {
+      const rec = latestByKey.get(item.raw) || latestByKey.get(item.clean);
+      if (!rec) {
+        notFound.push(item.raw);
+        continue;
+      }
+
+      if (seenRecIds.has(rec.id)) {
+        duplicates.push(item.raw);
+        continue;
+      }
+      seenRecIds.add(rec.id);
+
+      const statusOriginal = rec.status ? String(rec.status).trim() : 'Recebida';
+      const stUpper = statusOriginal.toUpperCase();
+
+      if (stUpper === 'EXPEDIDA') {
+        alreadyExpedida.push({
+          codigo: item.raw,
+          serial: rec.serial_number || item.raw,
+          lote: rec.lote_expedicao || ''
+        });
+        continue;
+      }
+
+      let category = 'pintura_pallet';
+      if (stUpper === '' || stUpper === 'RECEBIDA') {
+        category = 'recebida';
+      } else if (stUpper === 'RETORNO DE PINTURA') {
+        category = 'retorno_pintura';
+      } else if (stUpper.includes('SUCATA')) {
+        category = 'sucata';
+      }
+
+      if (!allowedSet.has(category)) {
+        skippedByStatus.push({
+          codigo: item.raw,
+          serial: rec.serial_number || item.raw,
+          statusAtual: statusOriginal
+        });
+        continue;
+      }
+
+      idsToUpdate.push(rec.id);
+      updated.push({
+        id: rec.id,
+        codigo: item.raw,
+        serial: rec.serial_number || item.raw,
+        modelo: rec.modelo || '',
+        statusAnterior: statusOriginal
+      });
+    }
+
+    const customLote = String(lote_expedicao || '').trim();
+    const finalLote = customLote ? customLote : `Alteração Manual (${uName})`;
+
+    if (idsToUpdate.length > 0) {
+      await pool.query(
+        `UPDATE recebimentos
+         SET status = 'Expedida',
+             lote_expedicao = $1,
+             data_expedicao = NOW()
+         WHERE id = ANY($2)`,
+        [finalLote, idsToUpdate]
+      );
+    }
+
+    res.json({
+      success: true,
+      loteExpedicao: finalLote,
+      totalInformados: uniqueInputs.length,
+      updatedCount: updated.length,
+      alreadyExpedidaCount: alreadyExpedida.length,
+      skippedByStatusCount: skippedByStatus.length,
+      notFoundCount: notFound.length,
+      duplicatesCount: duplicates.length,
+      updated,
+      alreadyExpedida,
+      skippedByStatus,
+      notFound
+    });
+  } catch (err) {
+    console.error('Erro ao alterar status de unidades para Expedida (Admin):', err);
+    res.status(500).json({ success: false, error: 'Erro interno no banco de dados ao atualizar unidades para Expedida.' });
+  }
+});
+
 // Summary of Sucata units (stats for today + recent Sucata units)
 app.get('/api/recebimentos/sucata/summary', async (req, res) => {
   try {
@@ -4145,12 +4331,22 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
 
       // Se esse ciclo de recebimento foi expedido
       if (r.status === 'Expedida' || r.lote_expedicao) {
+        const loteStr = String(r.lote_expedicao || '').trim();
+        const isManualAdmin = loteStr.toUpperCase().startsWith('ALTERAÇÃO MANUAL');
+        const manualUserMatch = loteStr.match(/\(([^)]+)\)/);
+        const expUsuario = isManualAdmin
+          ? (manualUserMatch ? manualUserMatch[1] : 'Administração')
+          : 'Expedição TIM';
+        const expTitulo = isManualAdmin
+          ? 'Expedida (Alteração Manual - Admin)'
+          : `Expedida no Lote ${loteStr || 'TIM'}`;
+
         history.push({
           etapa: 'Expedição',
-          titulo: `Expedida no Lote ${r.lote_expedicao || 'TIM'}`,
-          descricao: `Lote: ${r.lote_expedicao || '---'} | Status: Expedida${r.data_expedicao ? ' | Data: ' + new Date(r.data_expedicao).toLocaleString('pt-BR') : ''}`,
+          titulo: expTitulo,
+          descricao: `${isManualAdmin ? 'Origem' : 'Lote'}: ${loteStr || '---'} | Status: Expedida${r.data_expedicao ? ' | Data: ' + new Date(r.data_expedicao).toLocaleString('pt-BR') : ''}`,
           data_hora: r.data_expedicao || r.data_hora,
-          usuario: 'Expedição TIM',
+          usuario: expUsuario,
           status: 'Expedida',
           tipo: 'expedicao',
           icone: 'truck'

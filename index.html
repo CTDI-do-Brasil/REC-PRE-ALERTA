@@ -649,6 +649,65 @@
                 </header>
                 
                 <div class="reports-grid">
+                    <!-- Alterar Status de Unidades para Expedida (Admin) -->
+                    <div class="card glass report-card span-2" id="card-admin-marcar-expedida" style="flex-direction: column; align-items: stretch; gap: 1rem; text-align: left; border-left: 4px solid #10b981;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
+                            <div>
+                                <h3 style="display: flex; align-items: center; gap: 8px; margin: 0;">
+                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2"><rect x="1" y="3" width="15" height="13"></rect><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon><circle cx="5.5" cy="18.5" r="2.5"></circle><circle cx="18.5" cy="18.5" r="2.5"></circle></svg>
+                                    Alterar Status de Unidades para Expedida
+                                </h3>
+                                <p style="margin: 4px 0 0 0; color: var(--text-secondary); font-size: 0.9rem;">
+                                    Cole ou digite um ou mais códigos (<strong>Serial Number</strong>, <strong>GPON ID</strong> ou <strong>MAC</strong> — um por linha) para alterar o status para <strong>Expedida</strong>.
+                                </p>
+                            </div>
+                            <span id="admin-expedir-contador" style="font-size: 0.82rem; font-weight: 600; color: #34d399; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); padding: 4px 12px; border-radius: 14px;">0 códigos</span>
+                        </div>
+
+                        <div class="form-group" style="margin: 0;">
+                            <label for="admin-expedir-codigos" style="display: block; margin-bottom: 6px; font-size: 0.85rem; color: var(--text-secondary);">Códigos das Unidades (um por linha, ou separados por vírgula/espaço)</label>
+                            <textarea id="admin-expedir-codigos" rows="5" placeholder="Cole aqui os Seriais, GPON IDs ou MACs...&#10;Ex:&#10;ZTEGD1EB7D04&#10;48575443AABBCCDD" style="width: 100%; padding: 12px 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12); background: rgba(0,0,0,0.35); color: var(--text-primary); font-family: 'Consolas', 'Courier New', monospace; font-size: 0.92rem; resize: vertical; text-transform: uppercase; box-sizing: border-box;"></textarea>
+                        </div>
+
+                        <div style="display: flex; flex-direction: column; gap: 8px;">
+                            <span style="font-size: 0.82rem; color: var(--text-secondary); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;">Permitir alteração a partir dos status selecionados:</span>
+                            <div style="display: flex; flex-wrap: wrap; gap: 10px;">
+                                <label style="display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 8px; background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.35); color: #93c5fd; font-size: 0.88rem; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" class="chk-admin-expedir-status" value="recebida" checked style="accent-color: #10b981; width: 16px; height: 16px; cursor: pointer;">
+                                    Recebida
+                                </label>
+                                <label style="display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.14); color: var(--text-primary); font-size: 0.88rem; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" class="chk-admin-expedir-status" value="retorno_pintura" style="accent-color: #10b981; width: 16px; height: 16px; cursor: pointer;">
+                                    Retorno de Pintura
+                                </label>
+                                <label style="display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.14); color: var(--text-primary); font-size: 0.88rem; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" class="chk-admin-expedir-status" value="pintura_pallet" style="accent-color: #10b981; width: 16px; height: 16px; cursor: pointer;">
+                                    Em Pallet / Aguardando Pintura
+                                </label>
+                                <label style="display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 8px; background: rgba(244, 63, 94, 0.08); border: 1px solid rgba(244, 63, 94, 0.3); color: #fca5a5; font-size: 0.88rem; cursor: pointer; user-select: none;">
+                                    <input type="checkbox" class="chk-admin-expedir-status" value="sucata" style="accent-color: #f43f5e; width: 16px; height: 16px; cursor: pointer;">
+                                    Sucata
+                                </label>
+                            </div>
+                        </div>
+
+                        <div style="display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;">
+                            <div class="form-group" style="flex: 1; min-width: 220px; margin: 0;">
+                                <label for="admin-expedir-lote" style="display: block; margin-bottom: 6px; font-size: 0.85rem; color: var(--text-secondary);">Lote / Observação (opcional)</label>
+                                <input type="text" id="admin-expedir-lote" autocomplete="off" placeholder="Ex: Lote 15 (vazio = Alteração Manual)" style="width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12); background: rgba(0,0,0,0.35); color: var(--text-primary); font-size: 0.9rem; box-sizing: border-box;">
+                            </div>
+                            <button type="button" id="btn-admin-expedir-limpar" class="btn btn-secondary" style="padding: 10px 16px; white-space: nowrap;">
+                                Limpar
+                            </button>
+                            <button type="button" id="btn-admin-marcar-expedida" class="btn btn-primary" style="background: #059669; border-color: #059669; color: #fff; font-weight: 600; padding: 10px 20px; display: flex; align-items: center; gap: 8px; white-space: nowrap;">
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                                Alterar para Expedida
+                            </button>
+                        </div>
+
+                        <div id="admin-expedir-resultado" class="hidden" style="margin-top: 4px; padding: 14px 16px; border-radius: 10px; background: rgba(0, 0, 0, 0.3); border: 1px solid rgba(255, 255, 255, 0.1); font-size: 0.88rem;"></div>
+                    </div>
+
                     <div class="card glass report-card span-2" style="flex-direction: row; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; border-left: 4px solid #8b5cf6;">
                         <div style="flex: 1;">
                             <h3 style="display: flex; align-items: center; gap: 8px;">
