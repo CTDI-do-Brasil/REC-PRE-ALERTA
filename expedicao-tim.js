@@ -1598,6 +1598,7 @@ function openLotDetail(lotId) {
   STATE.currentLotId = lotId;
   const lot = STATE.lots.find(l => l.id === lotId);
   STATE.selectedForGroup = (lot && Array.isArray(lot.pendingPallets)) ? [...lot.pendingPallets] : [];
+  if (typeof limparConsultaUnidadeLote === 'function') limparConsultaUnidadeLote();
   showPage('lot-detail');
 }
 
@@ -2615,7 +2616,7 @@ function renderLotDetail() {
       const grpSummary = getGroupSummary(group.palletIds, group);
 
       return `
-        <div class="card mb-4">
+        <div class="card mb-4" data-group-id="${group.id}">
           <div class="card-header">
             <div>
               <span class="card-title">📦 Grupo ${group.number} (Pallet Físico) &nbsp;·&nbsp;</span>
@@ -2676,8 +2677,216 @@ function renderLotDetail() {
   if (isAberto && !document.querySelector('.modal-overlay.open')) {
     setTimeout(() => {
       const inp = document.getElementById('scan-input');
-      if (inp && document.activeElement !== inp && !document.querySelector('.modal-overlay.open')) inp.focus();
+      const lookupInp = document.getElementById('lot-unit-search-input');
+      if (inp && document.activeElement !== inp && document.activeElement !== lookupInp && !document.querySelector('.modal-overlay.open')) {
+        inp.focus();
+      }
     }, 60);
+  }
+}
+
+// ============================================================
+// CONSULTA DE UNIDADE DENTRO DO LOTE + HISTÓRICO COMPLETO
+// ============================================================
+function handleLotUnitSearchKey(e) {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    consultarUnidadeNoLote();
+  }
+}
+
+function limparConsultaUnidadeLote() {
+  const inp = document.getElementById('lot-unit-search-input');
+  const resEl = document.getElementById('lot-unit-search-result');
+  const clrBtn = document.getElementById('btn-lot-unit-clear');
+  if (inp) inp.value = '';
+  if (resEl) {
+    resEl.innerHTML = '';
+    resEl.style.display = 'none';
+  }
+  if (clrBtn) clrBtn.style.display = 'none';
+  document.querySelectorAll('#lot-groups-container .group-card-highlight').forEach(el => {
+    el.classList.remove('group-card-highlight');
+  });
+}
+
+function destacarGrupoNoLote(groupId) {
+  if (!groupId) return;
+  document.querySelectorAll('#lot-groups-container .group-card-highlight').forEach(el => {
+    el.classList.remove('group-card-highlight');
+  });
+  const card = document.querySelector(`#lot-groups-container [data-group-id="${CSS.escape(groupId)}"]`);
+  if (card) {
+    card.classList.add('group-card-highlight');
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => card.classList.remove('group-card-highlight'), 5000);
+  }
+}
+
+function formatLookupTimestamp(val) {
+  if (!val) return '—';
+  const s = String(val).trim();
+  if (/^\d{2}\/\d{2}\/\d{4}/.test(s)) return s;
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s;
+  return d.toLocaleString('pt-BR');
+}
+
+async function consultarUnidadeNoLote() {
+  const lot = getCurrentLot();
+  if (!lot) return;
+
+  const inp = document.getElementById('lot-unit-search-input');
+  const resEl = document.getElementById('lot-unit-search-result');
+  const clrBtn = document.getElementById('btn-lot-unit-clear');
+  const btn = document.getElementById('btn-lot-unit-search');
+  if (!inp || !resEl) return;
+
+  const q = inp.value.trim();
+  if (!q) {
+    showToast('Digite ou bipe o Serial, GPON, MAC ou Caixa para consultar.', 'warning');
+    inp.focus();
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Buscando...';
+  }
+  resEl.style.display = 'block';
+  resEl.innerHTML = `<div style="padding:12px;font-size:12.5px;color:var(--exp-text-muted);">🔎 Consultando <strong>${escapeHtml(q)}</strong> nos pallets do Lote #${lot.number} e no histórico completo do sistema...</div>`;
+  if (clrBtn) clrBtn.style.display = 'inline-flex';
+
+  try {
+    const resp = await fetch(`/api/expedicao-tim/lote/${encodeURIComponent(lot.id)}/consultar-unidade?q=${encodeURIComponent(q)}`, {
+      cache: 'no-store'
+    });
+    const data = await resp.json();
+
+    if (!resp.ok || !data.success) {
+      playBeep('error');
+      resEl.innerHTML = `<div class="lot-lookup-banner is-error"><div><strong style="color:#fca5a5;">❌ ${escapeHtml(data.error || 'Falha ao consultar unidade.')}</strong></div></div>`;
+      return;
+    }
+
+    const stMap = { aberto: 'Em Aberto', finalizado: 'Finalizado', expedido: 'Expedido' };
+    let bannerClass = 'is-error';
+    let bannerTitle = '';
+    let bannerSub = '';
+    let bannerAction = '';
+
+    if (data.verdict === 'IN_CURRENT_LOT' && data.currentLotMatch) {
+      const m = data.currentLotMatch;
+      playBeep('success');
+      bannerClass = 'is-ok';
+      const localTxt = m.type === 'pending'
+        ? 'Área de Agrupamento (Pendente)'
+        : `Grupo #${m.groupNumber} (Pallet Físico)`;
+      bannerTitle = `✅ UNIDADE LOCALIZADA NESTE LOTE (#${lot.number})`;
+      bannerSub = `Está no <strong>${localTxt}</strong> · Pallet <span class="badge badge-blue font-mono">${escapeHtml(m.palletId)}</span>${m.boxId ? ` · Caixa <strong>${escapeHtml(m.boxId)}</strong>` : ''} · Modelo <strong>${escapeHtml(m.model)}</strong>${m.nomeArquivo ? ` · Planilha: <em>${escapeHtml(m.nomeArquivo)}</em>` : ''}`;
+      if (m.groupId) {
+        bannerAction = `<button class="btn btn-primary btn-sm" style="background:#10b981;border-color:#10b981;" onclick="destacarGrupoNoLote('${escapeHtml(m.groupId)}')">📍 Ver Grupo #${m.groupNumber}</button>`;
+        setTimeout(() => destacarGrupoNoLote(m.groupId), 120);
+      }
+    } else if (data.verdict === 'IN_OTHER_LOT' && Array.isArray(data.otherLotMatches) && data.otherLotMatches.length > 0) {
+      const m = data.otherLotMatches[0];
+      playBeep('error');
+      bannerClass = 'is-warn';
+      const stTxt = stMap[m.lotStatus] || m.lotStatus;
+      const localTxt = m.type === 'pending' ? 'Área de Agrupamento' : `Grupo #${m.groupNumber}`;
+      bannerTitle = `⚠️ NÃO ESTÁ NESTE LOTE — ENCONTRADA NO LOTE #${m.lotNumber} (${stTxt})`;
+      bannerSub = `${localTxt} · Pallet <span class="badge badge-blue font-mono">${escapeHtml(m.palletId)}</span>${m.boxId ? ` · Caixa <strong>${escapeHtml(m.boxId)}</strong>` : ''} · Destino: <strong>${escapeHtml(m.lotDest || '—')}</strong>`;
+      bannerAction = `<button class="btn btn-primary btn-sm" onclick="openLotDetail('${escapeHtml(m.lotId)}')">📂 Abrir Lote #${m.lotNumber}</button>`;
+    } else if (data.verdict === 'IN_REPORT_ONLY' && data.latestReportMatch) {
+      const m = data.latestReportMatch;
+      playBeep('error');
+      bannerClass = 'is-info';
+      bannerTitle = `📦 NÃO ESTÁ NESTE LOTE — CONSTA NA PLANILHA (SEM LOTE)`;
+      bannerSub = `Encontrada na planilha <strong>${escapeHtml(m.nomeArquivo)}</strong> · Pallet <span class="badge badge-blue font-mono">${escapeHtml(m.palletId)}</span>${m.boxId ? ` · Caixa <strong>${escapeHtml(m.boxId)}</strong>` : ''} · Este pallet ainda não foi bipado em nenhum lote.`;
+    } else if (data.verdict === 'NOT_IN_LOT') {
+      playBeep('error');
+      bannerClass = 'is-error';
+      bannerTitle = `❌ UNIDADE NÃO ESTÁ EM NENHUM PALLET DESTE LOTE (#${lot.number})`;
+      bannerSub = `A unidade existe no sistema (veja o histórico completo abaixo), mas não consta em nenhuma planilha/pallet deste lote.`;
+    } else {
+      playBeep('error');
+      bannerClass = 'is-error';
+      bannerTitle = `❌ UNIDADE NÃO ENCONTRADA NO LOTE NEM NO SISTEMA`;
+      bannerSub = `Nenhum registro localizado para <strong>${escapeHtml(q)}</strong> em recebimentos, pré-alertas, pintura ou planilhas da Expedição TIM.`;
+    }
+
+    const u = data.unitInfo || {};
+    const showMeta = data.verdict !== 'NOT_FOUND';
+    const metaHtml = showMeta ? `
+      <div class="lot-lookup-meta-grid">
+        <div class="lot-lookup-meta-item">
+          <span class="lot-lookup-meta-label">Serial</span>
+          <span class="lot-lookup-meta-val font-mono">${escapeHtml(u.serial || '—')}</span>
+        </div>
+        <div class="lot-lookup-meta-item">
+          <span class="lot-lookup-meta-label">GPON ID</span>
+          <span class="lot-lookup-meta-val font-mono">${escapeHtml(u.gpon || '—')}</span>
+        </div>
+        <div class="lot-lookup-meta-item">
+          <span class="lot-lookup-meta-label">MAC</span>
+          <span class="lot-lookup-meta-val font-mono">${escapeHtml(u.mac || '—')}</span>
+        </div>
+        <div class="lot-lookup-meta-item">
+          <span class="lot-lookup-meta-label">Modelo</span>
+          <span class="lot-lookup-meta-val">${escapeHtml(u.modelo || '—')}</span>
+        </div>
+        <div class="lot-lookup-meta-item">
+          <span class="lot-lookup-meta-label">Status Atual</span>
+          <span class="lot-lookup-meta-val" style="color:#6ee7b7;">${escapeHtml(u.statusAtual || '—')}</span>
+        </div>
+      </div>
+    ` : '';
+
+    const tl = Array.isArray(data.timeline) ? data.timeline : [];
+    const timelineHtml = tl.length > 0 ? `
+      <div class="lot-lookup-timeline">
+        <div style="font-size:12px;font-weight:800;color:var(--exp-text-secondary);margin-bottom:8px;">
+          📜 Histórico Completo da Unidade (${tl.length} evento${tl.length === 1 ? '' : 's'})
+        </div>
+        <div class="lot-lookup-timeline-list">
+          ${tl.map(ev => `
+            <div class="lot-lookup-timeline-item ${ev.destaque ? 'is-highlight' : ''}" style="border-left-color:${escapeHtml(ev.cor || '#60a5fa')};">
+              <div style="font-size:16px;line-height:1.2;">${ev.icone || '•'}</div>
+              <div style="flex:1;min-width:0;">
+                <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <strong style="font-size:12.5px;color:var(--exp-text-primary);">${escapeHtml(ev.titulo)}</strong>
+                  <span style="font-size:11px;color:var(--exp-text-muted);">${escapeHtml(formatLookupTimestamp(ev.data))}${ev.usuario ? ` · 👤 ${escapeHtml(ev.usuario)}` : ''}</span>
+                </div>
+                <div style="font-size:11.5px;color:var(--exp-text-secondary);margin-top:3px;">${escapeHtml(ev.descricao)}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : '';
+
+    resEl.innerHTML = `
+      <div class="lot-lookup-banner ${bannerClass}">
+        <div style="flex:1;min-width:240px;">
+          <div style="font-size:13.5px;font-weight:800;color:var(--exp-text-primary);">${bannerTitle}</div>
+          <div style="font-size:12px;color:var(--exp-text-secondary);margin-top:4px;line-height:1.5;">${bannerSub}</div>
+        </div>
+        ${bannerAction ? `<div style="display:flex;gap:8px;align-items:center;">${bannerAction}</div>` : ''}
+      </div>
+      ${metaHtml}
+      ${timelineHtml}
+    `;
+
+    inp.select();
+  } catch (err) {
+    console.error('Erro ao consultar unidade no lote:', err);
+    playBeep('error');
+    resEl.innerHTML = `<div class="lot-lookup-banner is-error"><div><strong style="color:#fca5a5;">❌ Erro de conexão ao consultar o servidor.</strong></div></div>`;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '🔍 Consultar';
+    }
   }
 }
 

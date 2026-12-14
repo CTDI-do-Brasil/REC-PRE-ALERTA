@@ -13,7 +13,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <!-- Styles -->
     <link rel="stylesheet" href="style.css">
-    <link rel="stylesheet" href="expedicao-tim.css?v=2.3.1">
+    <link rel="stylesheet" href="expedicao-tim.css?v=2.4.0">
 </head>
 <body>
     <div class="app-container">
@@ -1140,6 +1140,22 @@
                             <!-- Summary -->
                             <div class="summary-grid" id="lot-summary-grid"></div>
 
+                            <!-- Consulta de Unidade no Lote & Histórico -->
+                            <div class="lot-unit-lookup-card" id="lot-unit-lookup-box">
+                                <div class="lot-unit-lookup-header">
+                                    <div>
+                                        <div class="lot-unit-lookup-title">🔍 Consultar Unidade no Lote &amp; Histórico</div>
+                                        <div class="lot-unit-lookup-sub">Bipe ou digite o Serial, GPON, MAC ou Caixa para verificar se está nos pallets deste lote e ver todo o histórico</div>
+                                    </div>
+                                </div>
+                                <div class="lot-unit-lookup-row">
+                                    <input class="scan-input" id="lot-unit-search-input" placeholder="Bipe ou digite Serial, GPON, MAC ou Caixa..." onkeydown="handleLotUnitSearchKey(event)" autocomplete="off" />
+                                    <button class="btn btn-primary" id="btn-lot-unit-search" onclick="consultarUnidadeNoLote()">🔍 Consultar</button>
+                                    <button class="btn btn-ghost" id="btn-lot-unit-clear" onclick="limparConsultaUnidadeLote()" style="display:none;">✕ Limpar</button>
+                                </div>
+                                <div id="lot-unit-search-result" style="display:none;margin-top:14px;"></div>
+                            </div>
+
                             <!-- Scan area -->
                             <div class="scan-box" id="scan-box-area">
                                 <h3>📡 Área de Bipagem</h3>
@@ -1827,7 +1843,7 @@
     <!-- Toast container -->
     <div id="toast-container"></div>
 
-    <script src="expedicao-tim.js?v=2.3.1"></script>
-    <script src="app.js?v=2.3.1"></script>
+    <script src="expedicao-tim.js?v=2.4.0"></script>
+    <script src="app.js?v=2.4.0"></script>
 </body>
 </html>

@@ -5987,6 +5987,441 @@ app.post('/api/expedicao-tim/lote/:id/status', async (req, res) => {
   }
 });
 
+// 1.9 Consultar se uma unidade (Serial, GPON, MAC, Caixa ou Pallet) está dentro deste lote + histórico completo
+app.get('/api/expedicao-tim/lote/:id/consultar-unidade', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const rawQuery = String(req.query.q || '').trim();
+    if (!rawQuery) {
+      return res.status(400).json({ success: false, error: 'Informe o Serial, GPON, MAC ou Caixa para consultar.' });
+    }
+
+    const cleanQ = rawQuery.toUpperCase();
+    const strippedQ = cleanQ.replace(/[^A-Z0-9]/g, '');
+    const stdQueryPallet = stdPallet(rawQuery);
+    const searchTermsSet = new Set([cleanQ]);
+    if (strippedQ) searchTermsSet.add(strippedQ);
+    if (strippedQ.length === 12 && /^[0-9A-F]{12}$/.test(strippedQ)) {
+      searchTermsSet.add(strippedQ.match(/.{1,2}/g).join(':'));
+    }
+    const searchTerms = Array.from(searchTermsSet).filter(Boolean);
+
+    // 1. Carregar todos os lotes da Expedição TIM
+    const { lots: allLots } = await loadAllExpedicaoLots(pool);
+    const currentLot = allLots.find(l => l.id === id) || null;
+    if (!currentLot) {
+      return res.status(404).json({ success: false, error: 'Lote não encontrado.' });
+    }
+
+    // 2. Consultar histórico principal da unidade no PostgreSQL (recebimentos, pre_alertas, pintura/garantia, retorno)
+    let recebimentosRows = [];
+    let preAlerta = null;
+    let pinturaRows = [];
+    let retornoRows = [];
+    const allIdentifiers = new Set(searchTerms);
+
+    try {
+      const recRes = await pool.query(
+        `SELECT * FROM recebimentos
+         WHERE (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($1))
+            OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($1))
+            OR (mac IS NOT NULL AND mac != '' AND UPPER(REPLACE(REPLACE(mac, ':', ''), '-', '')) = ANY($1))
+            OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($1))
+         ORDER BY id DESC`,
+        [searchTerms]
+      );
+      recebimentosRows = recRes.rows || [];
+
+      for (const r of recebimentosRows) {
+        if (r.serial_number) allIdentifiers.add(String(r.serial_number).trim().toUpperCase());
+        if (r.gpon_id) allIdentifiers.add(String(r.gpon_id).trim().toUpperCase());
+        if (r.mac) {
+          const m = String(r.mac).trim().toUpperCase();
+          allIdentifiers.add(m);
+          allIdentifiers.add(m.replace(/[^A-Z0-9]/g, ''));
+        }
+      }
+
+      const idList = Array.from(allIdentifiers).filter(Boolean);
+
+      const preRes = await pool.query(
+        `SELECT * FROM pre_alertas
+         WHERE UPPER(TRIM(serial)) = ANY($1)
+            OR UPPER(REPLACE(REPLACE(serial, ':', ''), '-', '')) = ANY($1)
+         ORDER BY id DESC LIMIT 5`,
+        [idList]
+      );
+      preAlerta = (preRes.rows && preRes.rows[0]) || null;
+
+      const palRes = await pool.query(
+        `SELECT ppi.*, p.status AS status_pallet, p.tipo AS tipo_pallet, p.data_criacao AS pallet_data_criacao,
+                p.data_fechamento AS pallet_data_fechamento, p.usuario_criacao AS pallet_usuario_criacao
+         FROM pallet_pintura_itens ppi
+         LEFT JOIN pallets_pintura p ON p.id = ppi.pallet_id
+         WHERE (ppi.serial_number IS NOT NULL AND ppi.serial_number != '' AND UPPER(TRIM(ppi.serial_number)) = ANY($1))
+            OR (ppi.gpon_id IS NOT NULL AND ppi.gpon_id != '' AND UPPER(TRIM(ppi.gpon_id)) = ANY($1))
+            OR (ppi.mac IS NOT NULL AND ppi.mac != '' AND UPPER(REPLACE(REPLACE(ppi.mac, ':', ''), '-', '')) = ANY($1))
+            OR (ppi.mac IS NOT NULL AND ppi.mac != '' AND UPPER(TRIM(ppi.mac)) = ANY($1))
+         ORDER BY ppi.id DESC`,
+        [idList]
+      );
+      pinturaRows = palRes.rows || [];
+
+      const retRes = await pool.query(
+        `SELECT * FROM retorno_pintura_itens
+         WHERE (serial_number IS NOT NULL AND serial_number != '' AND UPPER(TRIM(serial_number)) = ANY($1))
+            OR (gpon_id IS NOT NULL AND gpon_id != '' AND UPPER(TRIM(gpon_id)) = ANY($1))
+            OR (mac IS NOT NULL AND mac != '' AND UPPER(REPLACE(REPLACE(mac, ':', ''), '-', '')) = ANY($1))
+            OR (mac IS NOT NULL AND mac != '' AND UPPER(TRIM(mac)) = ANY($1))
+         ORDER BY id DESC`,
+        [idList]
+      );
+      retornoRows = retRes.rows || [];
+    } catch (dbErr) {
+      console.warn('[Consulta Lote] Aviso ao consultar tabelas principais no PostgreSQL:', dbErr.message);
+    }
+
+    const idListSet = new Set(Array.from(allIdentifiers).filter(Boolean));
+
+    // 3. Reunir fontes de planilhas da Expedição TIM da MAIS RECENTE para a MAIS ANTIGA
+    const importSources = [];
+    const seenImpIds = new Set();
+
+    // 3a. Relatório ativo (PostgreSQL ou memória)
+    try {
+      const repRes = await pool.query(
+        `SELECT report_data, importacao_id, nome_arquivo, updated_at FROM expedicao_tim_relatorio ORDER BY id DESC LIMIT 1`
+      );
+      if (repRes.rows.length > 0 && Array.isArray(repRes.rows[0].report_data) && repRes.rows[0].report_data.length > 0) {
+        const rr = repRes.rows[0];
+        if (rr.importacao_id) seenImpIds.add(rr.importacao_id);
+        importSources.push({
+          importId: rr.importacao_id || 'ACTIVE_REPORT',
+          nomeArquivo: rr.nome_arquivo || 'Planilha Ativa',
+          createdAt: rr.updated_at || new Date().toISOString(),
+          isActive: true,
+          rows: rr.report_data
+        });
+      }
+    } catch (_) {}
+
+    if (importSources.length === 0 && expedicaoTimMemoryStore.relatorio && Array.isArray(expedicaoTimMemoryStore.relatorio.reportData) && expedicaoTimMemoryStore.relatorio.reportData.length > 0) {
+      const mr = expedicaoTimMemoryStore.relatorio;
+      if (mr.importacaoId) seenImpIds.add(mr.importacaoId);
+      importSources.push({
+        importId: mr.importacaoId || 'ACTIVE_REPORT',
+        nomeArquivo: mr.nomeArquivo || 'Planilha Ativa',
+        createdAt: mr.updatedAt || new Date().toISOString(),
+        isActive: true,
+        rows: mr.reportData
+      });
+    }
+
+    // 3b. Importações históricas no PostgreSQL (mais recente -> mais antiga)
+    try {
+      const impRes = await pool.query(
+        `SELECT id, nome_arquivo, created_at, usuario, report_data
+         FROM expedicao_tim_importacoes
+         WHERE report_data IS NOT NULL
+         ORDER BY created_at DESC`
+      );
+      for (const imp of (impRes.rows || [])) {
+        if (imp.id && seenImpIds.has(imp.id)) continue;
+        if (imp.id) seenImpIds.add(imp.id);
+        if (Array.isArray(imp.report_data) && imp.report_data.length > 0) {
+          importSources.push({
+            importId: imp.id,
+            nomeArquivo: imp.nome_arquivo || 'relatorio.xlsx',
+            createdAt: imp.created_at,
+            usuario: imp.usuario || '',
+            rows: imp.report_data
+          });
+        }
+      }
+    } catch (_) {}
+
+    // 3c. Memória de contingência (importações)
+    if (Array.isArray(expedicaoTimMemoryStore.importacoes)) {
+      const sortedMem = [...expedicaoTimMemoryStore.importacoes].sort((a, b) =>
+        new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      );
+      for (const imp of sortedMem) {
+        if (imp.id && seenImpIds.has(imp.id)) continue;
+        if (imp.id) seenImpIds.add(imp.id);
+        if (Array.isArray(imp.report_data) && imp.report_data.length > 0) {
+          importSources.push({
+            importId: imp.id,
+            nomeArquivo: imp.nome_arquivo || 'relatorio.xlsx',
+            createdAt: imp.created_at,
+            usuario: imp.usuario || '',
+            rows: imp.report_data
+          });
+        }
+      }
+    }
+
+    // 3d. Fallback MinIO para importação vinculada ao lote atual (caso DB offline)
+    if (currentLot.importacaoId && !seenImpIds.has(currentLot.importacaoId)) {
+      try {
+        const minioImp = await getExpedicaoMinio(`importacoes/${currentLot.importacaoId}.json`);
+        if (minioImp && Array.isArray(minioImp.report_data || minioImp.reportData)) {
+          seenImpIds.add(currentLot.importacaoId);
+          importSources.push({
+            importId: currentLot.importacaoId,
+            nomeArquivo: minioImp.nome_arquivo || currentLot.importacaoArquivo || 'relatorio.xlsx',
+            createdAt: minioImp.created_at || currentLot.createdAt,
+            usuario: minioImp.usuario || '',
+            rows: minioImp.report_data || minioImp.reportData
+          });
+        }
+      } catch (_) {}
+    }
+
+    // 4. Procurar a unidade em todas as importações (respeitando a última importação de cada pallet)
+    const importAppearances = [];
+    const latestImportByPallet = new Map(); // palletId -> primeira (mais recente) aparição da unidade nesse pallet
+    let latestUnitMatch = null;
+    const isQueryPalletId = /^P[A-Z]?\d{4,}$/i.test(cleanQ);
+
+    for (const src of importSources) {
+      const seenInThisImport = new Set();
+      for (const r of (src.rows || [])) {
+        if (!r) continue;
+        const rowSerial = String(r.serial || '').trim().toUpperCase();
+        const rowSerialStripped = rowSerial.replace(/[^A-Z0-9]/g, '');
+        const rowBox = String(r.boxId || r.boxes || r.caixa || '').trim().toUpperCase();
+        const rawPal = String(r.palletId || r.pallet || '').trim();
+        const rowPalletStd = stdPallet(rawPal);
+
+        const matchedBySerial = Boolean(rowSerial && (idListSet.has(rowSerial) || (rowSerialStripped && idListSet.has(rowSerialStripped))));
+        const matchedByBox = Boolean(rowBox && (rowBox === cleanQ || rowBox === strippedQ));
+        const matchedByPallet = Boolean(isQueryPalletId && rowPalletStd && rowPalletStd === stdQueryPallet);
+
+        if (!matchedBySerial && !matchedByBox && !matchedByPallet) continue;
+
+        const dedupKey = `${rowPalletStd}|${rowBox}|${matchedByPallet ? 'PALLET' : rowSerial}`;
+        if (seenInThisImport.has(dedupKey)) continue;
+        seenInThisImport.add(dedupKey);
+
+        const matchObj = {
+          importId: src.importId,
+          nomeArquivo: src.nomeArquivo,
+          createdAt: src.createdAt,
+          usuario: src.usuario || '',
+          palletId: rowPalletStd,
+          rawPalletId: rawPal || rowPalletStd,
+          boxId: String(r.boxId || r.boxes || r.caixa || '').trim(),
+          model: String(r.model || r.modelo || '').trim() || '—',
+          dest: String(r.dest || r.destino || '').trim() || '—',
+          serial: matchedByPallet ? '' : (String(r.serial || '').trim() || cleanQ),
+          matchedBy: matchedBySerial ? 'serial' : (matchedByBox ? 'caixa' : 'pallet')
+        };
+
+        importAppearances.push(matchObj);
+        if (!latestUnitMatch) latestUnitMatch = matchObj;
+        if (rowPalletStd && !latestImportByPallet.has(rowPalletStd)) {
+          latestImportByPallet.set(rowPalletStd, matchObj);
+        }
+      }
+    }
+
+    // 5. Mapear em qual(is) lote(s) da Expedição TIM os pallets da unidade estão alocados
+    let currentLotMatch = null;
+    const otherLotMatches = [];
+    const seenLotMatchKey = new Set();
+
+    // Também checa direto nos grupos/pendentes do lote atual se o usuário digitou um Pallet ID diretamente
+    if (isQueryPalletId && stdQueryPallet) {
+      const directLoc = findPalletInLots(allLots, stdQueryPallet, currentLot.id);
+      if (directLoc && !latestImportByPallet.has(stdQueryPallet)) {
+        latestImportByPallet.set(stdQueryPallet, {
+          importId: currentLot.importacaoId || null,
+          nomeArquivo: currentLot.importacaoArquivo || '',
+          createdAt: currentLot.createdAt,
+          palletId: stdQueryPallet,
+          rawPalletId: stdQueryPallet,
+          boxId: '',
+          model: '—',
+          dest: currentLot.dest || '—',
+          serial: '',
+          matchedBy: 'pallet'
+        });
+      }
+    }
+
+    // Verificar os pallets encontrados (começando pelo mais recente)
+    for (const [pId, matchInfo] of latestImportByPallet.entries()) {
+      const loc = findPalletInLots(allLots, pId, currentLot.id);
+      if (!loc) continue;
+      const targetLot = allLots.find(l => l.id === loc.lotId);
+      const key = `${loc.lotId}|${pId}|${loc.type}`;
+      if (seenLotMatchKey.has(key)) continue;
+      seenLotMatchKey.add(key);
+
+      const enriched = {
+        ...matchInfo,
+        type: loc.type, // 'group' ou 'pending'
+        lotId: loc.lotId,
+        lotNumber: loc.lotNumber,
+        lotDest: loc.lotDest,
+        lotStatus: loc.lotStatus,
+        groupId: loc.groupId || null,
+        groupNumber: loc.groupNumber || null,
+        lotCreatedAt: targetLot ? targetLot.createdAt : null,
+        expeditionData: targetLot ? targetLot.expeditionData : null
+      };
+
+      if (loc.isCurrentLot) {
+        if (!currentLotMatch) currentLotMatch = enriched;
+      } else {
+        otherLotMatches.push(enriched);
+      }
+    }
+
+    // 6. Definir veredito claro para a UI
+    const hasSystemRecord = recebimentosRows.length > 0 || Boolean(preAlerta) || pinturaRows.length > 0 || retornoRows.length > 0;
+    let verdict = 'NOT_FOUND';
+    if (currentLotMatch) {
+      verdict = 'IN_CURRENT_LOT';
+    } else if (otherLotMatches.length > 0) {
+      verdict = 'IN_OTHER_LOT';
+    } else if (latestUnitMatch) {
+      verdict = 'IN_REPORT_ONLY';
+    } else if (hasSystemRecord) {
+      verdict = 'NOT_IN_LOT';
+    }
+
+    // 7. Consolidar dados cadastrais da unidade
+    const latestRec = recebimentosRows[0] || null;
+    const unitInfo = {
+      serial: (latestRec && latestRec.serial_number) || (latestUnitMatch && latestUnitMatch.serial) || (pinturaRows[0] && pinturaRows[0].serial_number) || (preAlerta && preAlerta.serial) || cleanQ,
+      gpon: (latestRec && latestRec.gpon_id) || (pinturaRows[0] && pinturaRows[0].gpon_id) || (retornoRows[0] && retornoRows[0].gpon_id) || null,
+      mac: (latestRec && latestRec.mac) || (pinturaRows[0] && pinturaRows[0].mac) || (retornoRows[0] && retornoRows[0].mac) || null,
+      modelo: (latestUnitMatch && latestUnitMatch.model && latestUnitMatch.model !== '—') ? latestUnitMatch.model : ((latestRec && latestRec.modelo) || (pinturaRows[0] && pinturaRows[0].modelo) || 'Não identificado'),
+      fabricante: (latestRec && latestRec.fabricante) || (pinturaRows[0] && pinturaRows[0].fabricante) || null,
+      statusAtual: (latestRec && latestRec.status) || (currentLotMatch && currentLotMatch.lotStatus === 'expedido' ? 'Expedida' : (hasSystemRecord ? 'Registrada' : (latestUnitMatch ? 'Em Planilha de Expedição' : 'Não localizada'))),
+      loteExpedicao: (latestRec && latestRec.lote_expedicao) || (currentLotMatch && currentLotMatch.expeditionData && currentLotMatch.expeditionData.loteIdent) || null,
+      dataExpedicao: (latestRec && latestRec.data_expedicao) || (currentLotMatch && currentLotMatch.expeditionData && currentLotMatch.expeditionData.dataHora) || null
+    };
+
+    // 8. Montar linha do tempo unificada (Histórico Completo)
+    const timeline = [];
+
+    if (preAlerta) {
+      timeline.push({
+        tipo: 'pre_alerta',
+        icone: '📄',
+        titulo: 'Pré-Alerta Carregado',
+        descricao: `NF: ${preAlerta.nota_fiscal || '—'} · ${preAlerta.descricao || 'Base de Pré-Alerta'}`,
+        data: preAlerta.data_importacao || preAlerta.created_at || null,
+        usuario: preAlerta.usuario || null,
+        cor: '#60a5fa'
+      });
+    }
+
+    for (const rec of recebimentosRows) {
+      timeline.push({
+        tipo: 'recebimento',
+        icone: '📥',
+        titulo: `Recebimento Registrado (${rec.status || 'Recebida'})`,
+        descricao: `Modelo: ${rec.modelo || '—'}${rec.nota_fiscal ? ` · NF: ${rec.nota_fiscal}` : ''}${rec.lote_expedicao ? ` · Lote Exp.: ${rec.lote_expedicao}` : ''}`,
+        data: rec.data_recebimento || rec.created_at || null,
+        usuario: rec.usuario || rec.super_user || null,
+        cor: '#34d399'
+      });
+    }
+
+    for (const pi of pinturaRows) {
+      const isGar = String(pi.tipo_pallet || '').toUpperCase() === 'GARANTIA' || String(pi.codigo_pallet || '').startsWith('PG');
+      timeline.push({
+        tipo: isGar ? 'garantia' : 'pintura',
+        icone: isGar ? '🛡️' : '🎨',
+        titulo: `${isGar ? 'Pallet de Garantia' : 'Pallet de Pintura'}: ${pi.codigo_pallet || '—'}`,
+        descricao: `Status do Pallet: ${pi.status_pallet || '—'} · Status Item: ${pi.status || '—'}`,
+        data: pi.data_bipagem || pi.pallet_data_criacao || null,
+        usuario: pi.usuario || pi.pallet_usuario_criacao || null,
+        cor: isGar ? '#a78bfa' : '#fbbf24'
+      });
+    }
+
+    for (const ret of retornoRows) {
+      timeline.push({
+        tipo: 'retorno_pintura',
+        icone: '↩️',
+        titulo: 'Retorno de Pintura',
+        descricao: `Status: ${ret.status || 'Retorno de Pintura'} · Modelo: ${ret.modelo || '—'}`,
+        data: ret.data_retorno || null,
+        usuario: ret.usuario || null,
+        cor: '#38bdf8'
+      });
+    }
+
+    // Importações da Expedição TIM (deduplicadas por importId + palletId)
+    const seenImpTimeline = new Set();
+    for (const imp of importAppearances) {
+      const tk = `${imp.importId}|${imp.palletId}|${imp.boxId}`;
+      if (seenImpTimeline.has(tk)) continue;
+      seenImpTimeline.add(tk);
+      const isLatest = Boolean(latestImportByPallet.get(imp.palletId) && latestImportByPallet.get(imp.palletId).importId === imp.importId);
+      timeline.push({
+        tipo: 'expedicao_import',
+        icone: '📊',
+        titulo: `Importada na Expedição TIM${isLatest ? ' (Última Importação)' : ' (Importação Anterior)'}`,
+        descricao: `Planilha: ${imp.nomeArquivo} · Pallet: ${imp.palletId}${imp.boxId ? ` · Caixa: ${imp.boxId}` : ''} · Modelo: ${imp.model}`,
+        data: imp.createdAt || null,
+        usuario: imp.usuario || null,
+        cor: isLatest ? '#60a5fa' : '#94a3b8'
+      });
+    }
+
+    // Lotes da Expedição TIM em que o pallet desta unidade está
+    const allLotMatchesForTimeline = [...(currentLotMatch ? [currentLotMatch] : []), ...otherLotMatches];
+    for (const lm of allLotMatchesForTimeline) {
+      const stLabel = lm.lotStatus === 'expedido' ? 'Expedido' : (lm.lotStatus === 'finalizado' ? 'Finalizado' : 'Em Aberto');
+      const localStr = lm.type === 'pending' ? 'Área de Agrupamento (Pendente)' : `Grupo #${lm.groupNumber} (Pallet Físico)`;
+      const expExtra = (lm.lotStatus === 'expedido' && lm.expeditionData)
+        ? ` · Expedido em ${lm.expeditionData.dataHora || '—'}${lm.expeditionData.motorista ? ` · Motorista: ${lm.expeditionData.motorista}` : ''}${lm.expeditionData.placa ? ` (${lm.expeditionData.placa})` : ''}`
+        : '';
+      timeline.push({
+        tipo: 'expedicao_lote',
+        icone: lm.lotStatus === 'expedido' ? '🚀' : '📦',
+        titulo: `Expedição TIM — Lote #${lm.lotNumber} (${stLabel})${lm.lotId === currentLot.id ? ' · LOTE ATUAL' : ''}`,
+        descricao: `${localStr} · Pallet ${lm.palletId}${lm.boxId ? ` · Caixa ${lm.boxId}` : ''} · Destino: ${lm.lotDest || '—'}${expExtra}`,
+        data: (lm.expeditionData && lm.expeditionData.expedidoEm) || lm.lotCreatedAt || null,
+        usuario: (lm.expeditionData && lm.expeditionData.responsavel) || null,
+        cor: lm.lotId === currentLot.id ? '#10b981' : '#f59e0b',
+        destaque: lm.lotId === currentLot.id
+      });
+    }
+
+    // Ordenar linha do tempo do mais recente para o mais antigo (eventos sem data ISO válida ficam ordenados no final)
+    const toTs = (d) => {
+      if (!d) return 0;
+      const t = new Date(d).getTime();
+      return isNaN(t) ? 0 : t;
+    };
+    timeline.sort((a, b) => toTs(b.data) - toTs(a.data));
+
+    res.json({
+      success: true,
+      query: rawQuery,
+      verdict,
+      inCurrentLot: Boolean(currentLotMatch),
+      lotId: currentLot.id,
+      lotNumber: currentLot.number,
+      currentLotMatch,
+      otherLotMatches,
+      latestReportMatch: latestUnitMatch,
+      unitInfo,
+      importAppearances: importAppearances.slice(0, 20),
+      timeline
+    });
+  } catch (err) {
+    console.error('Erro ao consultar unidade no lote:', err);
+    res.status(500).json({ success: false, error: 'Erro interno ao consultar unidade no servidor.' });
+  }
+});
+
 // 2. Salvar relatório importado
 app.post('/api/expedicao-tim/report', async (req, res) => {
   const { reportData, rawData, rawHeaders, columnMap, usuario, importId, nomeArquivo } = req.body;
