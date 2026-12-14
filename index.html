@@ -12,7 +12,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     <!-- Styles -->
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=2.4.1">
     <link rel="stylesheet" href="expedicao-tim.css?v=2.4.0">
 </head>
 <body>
@@ -118,17 +118,62 @@
                     
                     <form id="form-recebimento">
                         <div class="scan-grid" id="scan-grid">
-                            <div class="form-group">
-                                <label for="serial">Serial</label>
+                            <div class="form-group" id="group-serial">
+                                <label for="serial" class="recebimento-label-row">
+                                    <span>Serial</span>
+                                    <span id="badge-confirmed-serial" class="manual-confirmed-badge hidden">✓ Confirmado</span>
+                                </label>
                                 <input type="text" id="serial" class="scan-input" autocomplete="off" placeholder="Bipe o Serial">
+                                <div class="manual-confirm-box hidden" id="confirm-box-serial">
+                                    <div class="manual-confirm-header">
+                                        <span class="manual-confirm-badge">⌨️ Digitação manual detectada</span>
+                                        <div class="manual-confirm-actions">
+                                            <button type="button" class="manual-confirm-btn-ok" data-confirm-ok="serial" title="Confirmar digitação">Confirmar</button>
+                                            <button type="button" class="manual-confirm-btn-cancel" data-confirm-cancel="serial" title="Voltar e corrigir o valor original">Corrigir</button>
+                                        </div>
+                                    </div>
+                                    <label for="serial-confirm" class="manual-confirm-label">Redigite o Serial pela etiqueta para confirmar (original oculto)</label>
+                                    <input type="text" id="serial-confirm" class="scan-input manual-confirm-input" autocomplete="off" placeholder="Digite o Serial novamente">
+                                    <span class="manual-confirm-error hidden" id="confirm-error-serial"></span>
+                                </div>
                             </div>
                             <div class="form-group" id="group-pon">
-                                <label for="pon">PON ID / GPON</label>
+                                <label for="pon" class="recebimento-label-row">
+                                    <span>PON ID / GPON</span>
+                                    <span id="badge-confirmed-pon" class="manual-confirmed-badge hidden">✓ Confirmado</span>
+                                </label>
                                 <input type="text" id="pon" class="scan-input" autocomplete="off" placeholder="Bipe o PON ID">
+                                <div class="manual-confirm-box hidden" id="confirm-box-pon">
+                                    <div class="manual-confirm-header">
+                                        <span class="manual-confirm-badge">⌨️ Digitação manual detectada</span>
+                                        <div class="manual-confirm-actions">
+                                            <button type="button" class="manual-confirm-btn-ok" data-confirm-ok="pon" title="Confirmar digitação">Confirmar</button>
+                                            <button type="button" class="manual-confirm-btn-cancel" data-confirm-cancel="pon" title="Voltar e corrigir o valor original">Corrigir</button>
+                                        </div>
+                                    </div>
+                                    <label for="pon-confirm" class="manual-confirm-label">Redigite o PON ID / GPON pela etiqueta para confirmar (original oculto)</label>
+                                    <input type="text" id="pon-confirm" class="scan-input manual-confirm-input" autocomplete="off" placeholder="Digite o PON ID novamente">
+                                    <span class="manual-confirm-error hidden" id="confirm-error-pon"></span>
+                                </div>
                             </div>
-                            <div class="form-group">
-                                <label for="mac">MAC</label>
+                            <div class="form-group" id="group-mac">
+                                <label for="mac" class="recebimento-label-row">
+                                    <span>MAC</span>
+                                    <span id="badge-confirmed-mac" class="manual-confirmed-badge hidden">✓ Confirmado</span>
+                                </label>
                                 <input type="text" id="mac" class="scan-input" autocomplete="off" placeholder="Bipe o MAC">
+                                <div class="manual-confirm-box hidden" id="confirm-box-mac">
+                                    <div class="manual-confirm-header">
+                                        <span class="manual-confirm-badge">⌨️ Digitação manual detectada</span>
+                                        <div class="manual-confirm-actions">
+                                            <button type="button" class="manual-confirm-btn-ok" data-confirm-ok="mac" title="Confirmar digitação">Confirmar</button>
+                                            <button type="button" class="manual-confirm-btn-cancel" data-confirm-cancel="mac" title="Voltar e corrigir o valor original">Corrigir</button>
+                                        </div>
+                                    </div>
+                                    <label for="mac-confirm" class="manual-confirm-label">Redigite o MAC pela etiqueta para confirmar (original oculto)</label>
+                                    <input type="text" id="mac-confirm" class="scan-input manual-confirm-input" autocomplete="off" placeholder="Digite o MAC novamente">
+                                    <span class="manual-confirm-error hidden" id="confirm-error-mac"></span>
+                                </div>
                             </div>
                         </div>
 
@@ -1844,6 +1889,6 @@
     <div id="toast-container"></div>
 
     <script src="expedicao-tim.js?v=2.4.0"></script>
-    <script src="app.js?v=2.4.0"></script>
+    <script src="app.js?v=2.4.1"></script>
 </body>
 </html>

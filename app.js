@@ -1514,6 +1514,263 @@ document.getElementById('btn-clear-base').addEventListener('click', async () => 
 // ============================================================
 // Receive Logic
 // ============================================================
+const RECEBIMENTO_FIELD_IDS = ['serial', 'pon', 'mac'];
+const RECEBIMENTO_FIELD_LABELS = {
+    serial: 'Serial',
+    pon: 'PON ID / GPON',
+    mac: 'MAC'
+};
+
+function createEmptyManualFieldState() {
+    return {
+        timestamps: [],
+        lastKeydownTime: 0,
+        hadEditKey: false,
+        awaitingConfirm: false,
+        pendingOriginalValue: '',
+        confirmed: false,
+        confirmedValue: ''
+    };
+}
+
+const manualConfirmState = {
+    serial: createEmptyManualFieldState(),
+    pon: createEmptyManualFieldState(),
+    mac: createEmptyManualFieldState()
+};
+
+function isRecebimentoFieldActive(id) {
+    if (id !== 'pon') return true;
+    const modeloEl = document.getElementById('modelo');
+    const modelo = modeloEl ? modeloEl.value : '';
+    return !(window.modelFieldsConfig && window.modelFieldsConfig[modelo] === 2);
+}
+
+function getRecebimentoFieldValue(id) {
+    const state = manualConfirmState[id];
+    if (state && state.awaitingConfirm) {
+        return state.pendingOriginalValue;
+    }
+    const el = document.getElementById(id);
+    return el ? el.value.trim().toUpperCase() : '';
+}
+
+function isFieldManuallyTyped(id) {
+    const state = manualConfirmState[id];
+    if (!state) return false;
+    const val = getRecebimentoFieldValue(id);
+    if (!val) return false;
+    if (state.hadEditKey) return true;
+
+    const ts = state.timestamps;
+    // Sem rajada de teclas (ex.: preenchimento automático ou 1 único caractere)
+    if (ts.length < 2) return true;
+
+    const intervals = [];
+    for (let i = 1; i < ts.length; i++) {
+        intervals.push(ts[i] - ts[i - 1]);
+    }
+    const totalTime = ts[ts.length - 1] - ts[0];
+    const avg = totalTime / intervals.length;
+    const sorted = [...intervals].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    const maxInterval = sorted[sorted.length - 1];
+    const slowCount = intervals.filter(d => d >= 80).length;
+
+    // Leitor de código de barras envia rajada rápida (~5-45ms entre caracteres).
+    // Digitação manual (ou leitura + complemento manual) gera intervalos maiores.
+    if (median >= 65) return true;
+    if (avg >= 75) return true;
+    if (slowCount >= 2 && totalTime >= 600) return true;
+    if (maxInterval >= 350) return true;
+
+    return false;
+}
+
+function needsManualConfirmation(id) {
+    if (!isRecebimentoFieldActive(id)) return false;
+    const state = manualConfirmState[id];
+    if (!state) return false;
+    const val = getRecebimentoFieldValue(id);
+    if (!val) return false;
+    if (state.awaitingConfirm) return true;
+    if (state.confirmed && state.confirmedValue === val) return false;
+    return isFieldManuallyTyped(id);
+}
+
+function setManualConfirmError(id, message) {
+    const errEl = document.getElementById(`confirm-error-${id}`);
+    if (!errEl) return;
+    if (message) {
+        errEl.textContent = message;
+        errEl.classList.remove('hidden');
+    } else {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+    }
+}
+
+function openManualConfirmation(id, { focusConfirm = true } = {}) {
+    const state = manualConfirmState[id];
+    const origEl = document.getElementById(id);
+    const boxEl = document.getElementById(`confirm-box-${id}`);
+    const confirmEl = document.getElementById(`${id}-confirm`);
+    const badgeEl = document.getElementById(`badge-confirmed-${id}`);
+    if (!state || !origEl || !boxEl || !confirmEl) return;
+
+    if (!state.awaitingConfirm) {
+        const rawVal = origEl.value.trim().toUpperCase();
+        if (!rawVal) return;
+
+        state.pendingOriginalValue = rawVal;
+        state.awaitingConfirm = true;
+        state.confirmed = false;
+        state.confirmedValue = '';
+
+        // Oculta o valor original na tela sem usar type="password" (evita pop-up de salvar senha)
+        origEl.value = '•'.repeat(rawVal.length);
+        origEl.readOnly = true;
+        origEl.classList.add('input-masked-original');
+        origEl.classList.remove('input-manual-confirmed');
+
+        if (badgeEl) badgeEl.classList.add('hidden');
+        confirmEl.value = '';
+        setManualConfirmError(id, '');
+        boxEl.classList.remove('hidden');
+    }
+
+    if (focusConfirm) {
+        setTimeout(() => {
+            if (confirmEl) confirmEl.focus();
+        }, 25);
+    }
+}
+
+function cancelManualConfirmation(id) {
+    const state = manualConfirmState[id];
+    const origEl = document.getElementById(id);
+    const boxEl = document.getElementById(`confirm-box-${id}`);
+    const confirmEl = document.getElementById(`${id}-confirm`);
+    const badgeEl = document.getElementById(`badge-confirmed-${id}`);
+    if (!state || !origEl) return;
+
+    if (state.awaitingConfirm) {
+        origEl.value = state.pendingOriginalValue;
+    }
+    origEl.readOnly = false;
+    origEl.classList.remove('input-masked-original', 'input-manual-confirmed');
+
+    state.awaitingConfirm = false;
+    state.pendingOriginalValue = '';
+    state.confirmed = false;
+    state.confirmedValue = '';
+    state.hadEditKey = true; // Após corrigir, continuará exigindo confirmação
+
+    if (boxEl) boxEl.classList.add('hidden');
+    if (confirmEl) confirmEl.value = '';
+    if (badgeEl) badgeEl.classList.add('hidden');
+    setManualConfirmError(id, '');
+
+    origEl.focus();
+    origEl.select();
+}
+
+function resetManualFieldState(id, { clearValue = false } = {}) {
+    manualConfirmState[id] = createEmptyManualFieldState();
+    const origEl = document.getElementById(id);
+    const boxEl = document.getElementById(`confirm-box-${id}`);
+    const confirmEl = document.getElementById(`${id}-confirm`);
+    const badgeEl = document.getElementById(`badge-confirmed-${id}`);
+
+    if (origEl) {
+        origEl.readOnly = false;
+        origEl.classList.remove('input-masked-original', 'input-manual-confirmed');
+        if (clearValue) origEl.value = '';
+    }
+    if (boxEl) boxEl.classList.add('hidden');
+    if (confirmEl) confirmEl.value = '';
+    if (badgeEl) badgeEl.classList.add('hidden');
+    setManualConfirmError(id, '');
+}
+
+function resetAllManualConfirmStates({ clearValues = false } = {}) {
+    RECEBIMENTO_FIELD_IDS.forEach((id) => resetManualFieldState(id, { clearValue: clearValues }));
+}
+
+function advanceAfterRecebimentoField(id) {
+    const modelo = document.getElementById('modelo').value;
+    const isException = (window.modelFieldsConfig[modelo] === 2);
+
+    if (id === 'serial') {
+        if (isException) document.getElementById('mac').focus();
+        else document.getElementById('pon').focus();
+    } else if (id === 'pon') {
+        document.getElementById('mac').focus();
+    } else if (id === 'mac') {
+        processRecebimento();
+    }
+}
+
+function validateManualConfirmation(id, { advanceOnSuccess = true } = {}) {
+    const state = manualConfirmState[id];
+    const origEl = document.getElementById(id);
+    const boxEl = document.getElementById(`confirm-box-${id}`);
+    const confirmEl = document.getElementById(`${id}-confirm`);
+    const badgeEl = document.getElementById(`badge-confirmed-${id}`);
+    const label = RECEBIMENTO_FIELD_LABELS[id] || id.toUpperCase();
+
+    if (!state || !state.awaitingConfirm || !origEl || !confirmEl) return true;
+
+    const confirmVal = confirmEl.value.trim().toUpperCase();
+    const originalVal = state.pendingOriginalValue;
+
+    if (!confirmVal) {
+        playErrorBeep();
+        confirmEl.classList.remove('input-error-shake');
+        void confirmEl.offsetWidth;
+        confirmEl.classList.add('input-error-shake');
+        setTimeout(() => confirmEl.classList.remove('input-error-shake'), 600);
+        setManualConfirmError(id, `Digite o ${label} novamente para confirmar.`);
+        confirmEl.focus();
+        return false;
+    }
+
+    if (confirmVal !== originalVal) {
+        playErrorBeep();
+        confirmEl.classList.remove('input-error-shake');
+        void confirmEl.offsetWidth;
+        confirmEl.classList.add('input-error-shake');
+        setTimeout(() => confirmEl.classList.remove('input-error-shake'), 600);
+        setManualConfirmError(id, `Os valores não conferem! Redigite pela etiqueta ou clique em "Corrigir".`);
+        showMessage(`🚫 ERRO: A confirmação de ${label} não confere com o valor digitado anteriormente.`, 'error');
+        confirmEl.value = '';
+        confirmEl.focus();
+        return false;
+    }
+
+    // Confirmado com sucesso!
+    origEl.value = originalVal;
+    origEl.readOnly = false;
+    origEl.classList.remove('input-masked-original');
+    origEl.classList.add('input-manual-confirmed');
+
+    state.awaitingConfirm = false;
+    state.pendingOriginalValue = '';
+    state.confirmed = true;
+    state.confirmedValue = originalVal;
+
+    if (boxEl) boxEl.classList.add('hidden');
+    confirmEl.value = '';
+    setManualConfirmError(id, '');
+    if (badgeEl) badgeEl.classList.remove('hidden');
+    hideMessage();
+
+    if (advanceOnSuccess) {
+        setTimeout(() => advanceAfterRecebimentoField(id), 50);
+    }
+    return true;
+}
+
 function setupEventListeners() {
     const form = document.getElementById('form-recebimento');
 
@@ -1524,27 +1781,138 @@ function setupEventListeners() {
         });
     }
 
-    const inputs = ['serial', 'pon', 'mac'];
-    inputs.forEach((id) => {
+    RECEBIMENTO_FIELD_IDS.forEach((id) => {
         const el = document.getElementById(id);
+        const confirmEl = document.getElementById(`${id}-confirm`);
+        const btnOk = document.querySelector(`[data-confirm-ok="${id}"]`);
+        const btnCancel = document.querySelector(`[data-confirm-cancel="${id}"]`);
+
         if (el) {
             el.addEventListener('keydown', (e) => {
+                const state = manualConfirmState[id];
+
+                // Se já está aguardando confirmação, redireciona Enter/Tab para o campo de confirmação
+                if (state.awaitingConfirm) {
+                    if (e.key === 'Enter' || e.keyCode === 13 || e.key === 'Tab' || e.keyCode === 9) {
+                        e.preventDefault();
+                        if (confirmEl) confirmEl.focus();
+                    }
+                    return;
+                }
+
                 if (e.key === 'Enter' || e.keyCode === 13 || e.key === 'Tab' || e.keyCode === 9) {
                     e.preventDefault();
-                    const modelo = document.getElementById('modelo').value;
-                    const isException = (window.modelFieldsConfig[modelo] === 2);
-
-                    setTimeout(() => {
-                        if (id === 'serial') {
-                            if (isException) document.getElementById('mac').focus();
-                            else document.getElementById('pon').focus();
-                        } else if (id === 'pon') {
-                            document.getElementById('mac').focus();
-                        } else if (id === 'mac') {
-                            processRecebimento();
-                        }
-                    }, 50);
+                    if (needsManualConfirmation(id)) {
+                        openManualConfirmation(id, { focusConfirm: true });
+                        return;
+                    }
+                    setTimeout(() => advanceAfterRecebimentoField(id), 50);
+                    return;
                 }
+
+                if (e.key === 'Backspace' || e.key === 'Delete') {
+                    state.hadEditKey = true;
+                    return;
+                }
+
+                if (e.key && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey && /^[a-zA-Z0-9]$/.test(e.key)) {
+                    const now = performance.now();
+                    state.timestamps.push(now);
+                    state.lastKeydownTime = now;
+                }
+            });
+
+            el.addEventListener('input', () => {
+                const state = manualConfirmState[id];
+                if (state.awaitingConfirm) return;
+
+                const currentVal = el.value.trim().toUpperCase();
+                if (!currentVal) {
+                    resetManualFieldState(id);
+                    return;
+                }
+
+                // Se o operador alterou um campo que já havia sido confirmado, invalida a confirmação
+                if (state.confirmed && currentVal !== state.confirmedValue) {
+                    state.confirmed = false;
+                    state.confirmedValue = '';
+                    state.hadEditKey = true;
+                    el.classList.remove('input-manual-confirmed');
+                    const badgeEl = document.getElementById(`badge-confirmed-${id}`);
+                    if (badgeEl) badgeEl.classList.add('hidden');
+                }
+
+                // Fallback para teclados virtuais/IME onde keydown pode não registrar tecla imprimível
+                const now = performance.now();
+                if (now - state.lastKeydownTime > 35 && currentVal.length > state.timestamps.length) {
+                    state.timestamps.push(now);
+                }
+            });
+
+            // Ao sair do campo com mouse/clique após digitar manualmente, abre a confirmação na hora
+            el.addEventListener('blur', () => {
+                setTimeout(() => {
+                    const activeTab = document.querySelector('.tab-content.active');
+                    if (!activeTab || activeTab.id !== 'recebimento') return;
+
+                    const active = document.activeElement;
+                    if (active && (
+                        active.id === 'btn-limpar' ||
+                        active.id === 'modelo' ||
+                        active.id === `${id}-confirm` ||
+                        active.hasAttribute('data-confirm-cancel')
+                    )) {
+                        return;
+                    }
+
+                    const state = manualConfirmState[id];
+                    if (!state.awaitingConfirm && needsManualConfirmation(id)) {
+                        const movedInsideForm = active && (
+                            active.id === 'serial' ||
+                            active.id === 'pon' ||
+                            active.id === 'mac' ||
+                            active.id === 'btn-receber'
+                        );
+                        openManualConfirmation(id, { focusConfirm: Boolean(movedInsideForm) });
+                    }
+                }, 60);
+            });
+
+            // Impede copiar/recortar o valor original enquanto estiver oculto para confirmação
+            ['copy', 'cut'].forEach((evt) => {
+                el.addEventListener(evt, (e) => {
+                    if (manualConfirmState[id].awaitingConfirm) {
+                        e.preventDefault();
+                    }
+                });
+            });
+        }
+
+        if (confirmEl) {
+            confirmEl.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' || e.keyCode === 13 || e.key === 'Tab' || e.keyCode === 9) {
+                    e.preventDefault();
+                    validateManualConfirmation(id, { advanceOnSuccess: true });
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelManualConfirmation(id);
+                }
+            });
+
+            confirmEl.addEventListener('input', () => {
+                setManualConfirmError(id, '');
+            });
+        }
+
+        if (btnOk) {
+            btnOk.addEventListener('click', () => {
+                validateManualConfirmation(id, { advanceOnSuccess: true });
+            });
+        }
+
+        if (btnCancel) {
+            btnCancel.addEventListener('click', () => {
+                cancelManualConfirmation(id);
             });
         }
     });
@@ -1555,9 +1923,7 @@ function setupEventListeners() {
     const btnLimpar = document.getElementById('btn-limpar');
     if (btnLimpar) {
         btnLimpar.addEventListener('click', () => {
-            document.getElementById('serial').value = '';
-            document.getElementById('pon').value = '';
-            document.getElementById('mac').value = '';
+            resetAllManualConfirmStates({ clearValues: true });
             hideMessage();
             document.getElementById('serial').focus();
         });
@@ -1595,7 +1961,12 @@ function notifySpecialCharError(inputElement, charInfo = '') {
     const activeTab = document.querySelector('.tab-content.active');
     const isRecebimentoTab = activeTab && activeTab.id === 'recebimento';
     const isRecebimentoInput = inputElement && (
-        inputElement.id === 'serial' || inputElement.id === 'pon' || inputElement.id === 'mac'
+        inputElement.id === 'serial' ||
+        inputElement.id === 'pon' ||
+        inputElement.id === 'mac' ||
+        inputElement.id === 'serial-confirm' ||
+        inputElement.id === 'pon-confirm' ||
+        inputElement.id === 'mac-confirm'
     );
 
     if (!isRecebimentoTab || !isRecebimentoInput) {
@@ -1649,8 +2020,52 @@ function notifySpecialCharError(inputElement, charInfo = '') {
     showMessage('🚫 ERRO: Caractere especial não permitido! Apenas letras e números são aceitos.', 'error');
 }
 
-function applyDataFieldLock(inputElement, allowedType = 'alphanumeric') {
+function notifyPasteBlockedError(inputElement) {
+    const activeTab = document.querySelector('.tab-content.active');
+    const isRecebimentoTab = activeTab && activeTab.id === 'recebimento';
+    if (!isRecebimentoTab) return;
+
+    playErrorBeep();
+
+    if (inputElement) {
+        inputElement.classList.remove('input-error-shake');
+        void inputElement.offsetWidth;
+        inputElement.classList.add('input-error-shake');
+        setTimeout(() => {
+            if (inputElement) inputElement.classList.remove('input-error-shake');
+        }, 600);
+    }
+
+    let toast = document.getElementById('special-char-toast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'special-char-toast';
+        document.body.appendChild(toast);
+    }
+
+    toast.innerHTML = `
+        <div style="display: flex; align-items: center; gap: 14px;">
+            <span style="font-size: 1.6rem; line-height: 1;">🚫</span>
+            <div>
+                <strong style="display: block; font-size: 1rem; color: #fff; letter-spacing: 0.5px;">COLAR (CTRL+V) BLOQUEADO</strong>
+                <span style="font-size: 0.85rem; color: #fecdd3; font-weight: 500;">Não é permitido colar no Recebimento. Bipe com o leitor ou digite pela etiqueta.</span>
+            </div>
+        </div>
+    `;
+
+    toast.className = 'toast-notification show';
+
+    if (specialCharToastTimeout) clearTimeout(specialCharToastTimeout);
+    specialCharToastTimeout = setTimeout(() => {
+        toast.classList.remove('show');
+    }, 3500);
+
+    showMessage('🚫 ERRO: Colar (Ctrl+V) não é permitido no Recebimento. Bipe ou digite o código.', 'error');
+}
+
+function applyDataFieldLock(inputElement, allowedType = 'alphanumeric', options = {}) {
     if (!inputElement) return;
+    const blockPaste = Boolean(options && options.blockPaste);
 
     const sanitize = (val) => {
         if (!val) return '';
@@ -1668,6 +2083,11 @@ function applyDataFieldLock(inputElement, allowedType = 'alphanumeric') {
 
     // Intercepta beforeinput quando suportado (bloqueia antes da inserção)
     inputElement.addEventListener('beforeinput', (e) => {
+        if (blockPaste && (e.inputType === 'insertFromPaste' || e.inputType === 'insertFromDrop')) {
+            e.preventDefault();
+            notifyPasteBlockedError(inputElement);
+            return;
+        }
         if (!e.data) return;
         let hasInvalid = false;
         if (allowedType === 'alphanumeric') {
@@ -1708,6 +2128,9 @@ function applyDataFieldLock(inputElement, allowedType = 'alphanumeric') {
 
     // Sanitiza em tempo real e notifica se houve caractere especial (barcode scanners, autocompletes, teclados virtuais)
     inputElement.addEventListener('input', () => {
+        if (inputElement.readOnly && inputElement.classList.contains('input-masked-original')) {
+            return;
+        }
         const cleaned = sanitize(inputElement.value);
         if (inputElement.value !== cleaned) {
             const start = inputElement.selectionStart;
@@ -1717,9 +2140,13 @@ function applyDataFieldLock(inputElement, allowedType = 'alphanumeric') {
         }
     });
 
-    // Sanitiza colagens (paste) e avisa
+    // Sanitiza ou bloqueia colagens (paste) e arrastar/soltar (drop)
     inputElement.addEventListener('paste', (e) => {
         e.preventDefault();
+        if (blockPaste) {
+            notifyPasteBlockedError(inputElement);
+            return;
+        }
         const text = (e.clipboardData || window.clipboardData).getData('text');
         const cleaned = sanitize(text);
         if (text !== cleaned) {
@@ -1732,13 +2159,23 @@ function applyDataFieldLock(inputElement, allowedType = 'alphanumeric') {
         inputElement.setSelectionRange(start + cleaned.length, start + cleaned.length);
         inputElement.dispatchEvent(new Event('input', { bubbles: true }));
     });
+
+    if (blockPaste) {
+        inputElement.addEventListener('drop', (e) => {
+            e.preventDefault();
+            notifyPasteBlockedError(inputElement);
+        });
+    }
 }
 
 function setupDataFieldLocks() {
-    // 1. Recebimento de Unidades (Apenas campos de bipagem da unidade)
-    applyDataFieldLock(document.getElementById('serial'), 'alphanumeric');
-    applyDataFieldLock(document.getElementById('pon'), 'alphanumeric');
-    applyDataFieldLock(document.getElementById('mac'), 'alphanumeric');
+    // 1. Recebimento de Unidades (campos principais e de confirmação — Ctrl+V/paste bloqueado)
+    applyDataFieldLock(document.getElementById('serial'), 'alphanumeric', { blockPaste: true });
+    applyDataFieldLock(document.getElementById('pon'), 'alphanumeric', { blockPaste: true });
+    applyDataFieldLock(document.getElementById('mac'), 'alphanumeric', { blockPaste: true });
+    applyDataFieldLock(document.getElementById('serial-confirm'), 'alphanumeric', { blockPaste: true });
+    applyDataFieldLock(document.getElementById('pon-confirm'), 'alphanumeric', { blockPaste: true });
+    applyDataFieldLock(document.getElementById('mac-confirm'), 'alphanumeric', { blockPaste: true });
 
     // 2. Expedição Pintura
     applyDataFieldLock(document.getElementById('exp-scan-input'), 'alphanumeric');
@@ -1763,7 +2200,7 @@ function updateFormFields() {
     if (groupPon) {
         if (isException) {
             groupPon.style.display = 'none';
-            document.getElementById('pon').value = '';
+            resetManualFieldState('pon', { clearValue: true });
         } else {
             groupPon.style.display = 'block';
         }
@@ -1892,6 +2329,36 @@ async function processRecebimento() {
         const modelo = document.getElementById('modelo').value;
         const isException = (window.modelFieldsConfig[modelo] === 2);
 
+        // Garantia final: nenhum campo digitado manualmente pode ser recebido sem confirmação dupla
+        const activeFieldIds = isException ? ['serial', 'mac'] : ['serial', 'pon', 'mac'];
+        for (const fieldId of activeFieldIds) {
+            const state = manualConfirmState[fieldId];
+            const label = RECEBIMENTO_FIELD_LABELS[fieldId] || fieldId.toUpperCase();
+            if (state.awaitingConfirm) {
+                const confirmEl = document.getElementById(`${fieldId}-confirm`);
+                if (confirmEl && confirmEl.value.trim()) {
+                    const ok = validateManualConfirmation(fieldId, { advanceOnSuccess: false });
+                    if (!ok) {
+                        isProcessingRecebimento = false;
+                        if (btnReceber) btnReceber.disabled = false;
+                        return;
+                    }
+                } else {
+                    showMessage(`⌨️ Confirme o campo ${label} digitado manualmente antes de receber a unidade.`, 'warning');
+                    if (confirmEl) confirmEl.focus();
+                    isProcessingRecebimento = false;
+                    if (btnReceber) btnReceber.disabled = false;
+                    return;
+                }
+            } else if (needsManualConfirmation(fieldId)) {
+                openManualConfirmation(fieldId, { focusConfirm: true });
+                showMessage(`⌨️ Digitação manual detectada em ${label}. Redigite o valor pela etiqueta para confirmar.`, 'warning');
+                isProcessingRecebimento = false;
+                if (btnReceber) btnReceber.disabled = false;
+                return;
+            }
+        }
+
         let serial = document.getElementById('serial').value.trim().toUpperCase();
         let pon = isException ? '' : document.getElementById('pon').value.trim().toUpperCase();
         let mac = document.getElementById('mac').value.trim().toUpperCase();
@@ -1973,9 +2440,7 @@ async function processRecebimento() {
             } else {
                 showMessage('UNIDADE JA RECEBIDA (' + dateStr + ')', 'error');
             }
-            document.getElementById('serial').value = '';
-            if (!isException) document.getElementById('pon').value = '';
-            document.getElementById('mac').value = '';
+            resetAllManualConfirmStates({ clearValues: true });
             document.getElementById('serial').focus();
             isProcessingRecebimento = false;
             if (btnReceber) btnReceber.disabled = false;
@@ -2047,10 +2512,7 @@ async function confirmSegregar() {
 }
 
 async function saveRecebimento(unitData) {
-    const isException = (window.modelFieldsConfig[unitData.modelo] === 2);
-    document.getElementById('serial').value = '';
-    if (!isException) document.getElementById('pon').value = '';
-    document.getElementById('mac').value = '';
+    resetAllManualConfirmStates({ clearValues: true });
     document.getElementById('serial').focus();
 
     // send to backend to persist in Postgres
