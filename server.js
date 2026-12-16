@@ -333,6 +333,220 @@ function hasValidPassword(pwd) {
   return !invalidValues.includes(upper);
 }
 
+function isPlaceholderValue(val) {
+  if (!val || typeof val !== 'string') return true;
+  const upper = val.trim().toUpperCase();
+  if (!upper) return true;
+  return ['N/A', 'NA', 'NONE', 'NULL', '-', '0'].includes(upper);
+}
+
+function normalizeMacCode(val) {
+  if (isPlaceholderValue(val)) return '';
+  return String(val).trim().replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+}
+
+function areMacsCompatible(macA, macB, maxDiff = 5) {
+  const a = normalizeMacCode(macA);
+  const b = normalizeMacCode(macB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length === 12 && b.length === 12 && /^[0-9A-F]{12}$/.test(a) && /^[0-9A-F]{12}$/.test(b)) {
+    // Mesmo OUI (6 primeiros hex) e diferença dentro do bloco de 6 MACs da mesma ONU (offset máximo 0..5)
+    if (a.slice(0, 6) === b.slice(0, 6)) {
+      const diff = Math.abs(parseInt(a.slice(6), 16) - parseInt(b.slice(6), 16));
+      return diff <= maxDiff;
+    }
+  }
+  return false;
+}
+
+function buildGponVariants(val) {
+  const clean = isPlaceholderValue(val) ? '' : sanitizeDataCode(String(val));
+  if (!clean) return [];
+  const variants = new Set([clean]);
+  if (clean.startsWith('HWTC') && clean.length > 4) {
+    variants.add('48575443' + clean.slice(4));
+  } else if (clean.startsWith('48575443') && clean.length > 8) {
+    variants.add('HWTC' + clean.slice(8));
+  } else if (clean.startsWith('ZTEG') && clean.length > 4) {
+    variants.add('5A544547' + clean.slice(4));
+  } else if (clean.startsWith('5A544547') && clean.length > 8) {
+    variants.add('ZTEG' + clean.slice(8));
+  }
+  return Array.from(variants);
+}
+
+function resolveUnitLookupKeys({ gpon, serial, mac }) {
+  const rawPon = isPlaceholderValue(gpon) ? '' : sanitizeDataCode(String(gpon));
+  const rawSerial = isPlaceholderValue(serial) ? '' : sanitizeDataCode(String(serial));
+  const macNorm = normalizeMacCode(mac);
+
+  let effectivePon = rawPon;
+  let effectiveSerial = rawSerial;
+
+  // Corrige inversão comum no ZXHN F6600P (ZTEGD = GPON, ZTE3 = Serial)
+  const ponLooksLikeZteSerial = rawPon.startsWith('ZTE3');
+  const serialLooksLikeZteGpon = rawSerial.startsWith('ZTEG') || rawSerial.startsWith('5A544547');
+  if (ponLooksLikeZteSerial && serialLooksLikeZteGpon) {
+    effectivePon = rawSerial;
+    effectiveSerial = rawPon;
+  } else if (!effectivePon && rawSerial && (
+    rawSerial.startsWith('ZTEG') || rawSerial.startsWith('5A544547') || rawSerial.startsWith('ZTE3') ||
+    rawSerial.startsWith('TLCT') || rawSerial.startsWith('HWTC') || rawSerial.startsWith('48575443')
+  )) {
+    effectivePon = rawSerial;
+  }
+
+  const ponSet = new Set();
+  buildGponVariants(effectivePon).forEach(v => ponSet.add(v));
+  if (rawPon && rawPon !== effectivePon) {
+    buildGponVariants(rawPon).forEach(v => ponSet.add(v));
+  }
+  // Também adiciona variantes GPON se o serial parecer GPON
+  if (rawSerial && (rawSerial.startsWith('ZTEG') || rawSerial.startsWith('5A544547') || rawSerial.startsWith('TLCT') || rawSerial.startsWith('HWTC') || rawSerial.startsWith('48575443'))) {
+    buildGponVariants(rawSerial).forEach(v => ponSet.add(v));
+  }
+
+  const serialSet = new Set();
+  if (effectiveSerial) serialSet.add(effectiveSerial);
+  if (rawSerial && rawSerial !== effectiveSerial) serialSet.add(rawSerial);
+  if (rawPon && rawPon !== effectivePon) serialSet.add(rawPon);
+
+  return {
+    effectivePon,
+    effectiveSerial,
+    ponSet,
+    serialSet,
+    macNorm
+  };
+}
+
+function pickBestEtiquetaCandidate(candidates, { ponSet, serialSet, macNorm }) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  let best = null;
+  let bestScore = null;
+
+  for (const e of candidates) {
+    const eGpon = isPlaceholderValue(e.gpon_sn) ? '' : sanitizeDataCode(String(e.gpon_sn));
+    const eSerial = isPlaceholderValue(e.cpe_sn) ? '' : sanitizeDataCode(String(e.cpe_sn));
+    const eMac = normalizeMacCode(e.mac);
+    const eHasPwd = hasValidPassword(e.password_router);
+
+    const gponExact = !!(eGpon && ponSet.has(eGpon));
+    const serialExact = !!(eSerial && serialSet.has(eSerial));
+    const macExact = !!(eMac && macNorm && eMac === macNorm);
+    const macBlock = !!(eMac && macNorm && !macExact && areMacsCompatible(eMac, macNorm, 5));
+    const gponSwapped = !!(eGpon && serialSet.has(eGpon));
+    const serialSwapped = !!(eSerial && ponSet.has(eSerial));
+
+    let tier = 0;
+    if (gponExact && serialExact && macExact) {
+      tier = 6;
+    } else if (gponExact && serialExact && (!eMac || !macNorm || macBlock)) {
+      tier = 5;
+    } else if (gponExact && (macExact || macBlock) && (!eSerial || serialSet.size === 0)) {
+      tier = 4;
+    } else if (gponExact && (serialExact || (!eSerial && !eMac))) {
+      tier = 4;
+    } else if (gponExact || (gponSwapped && serialSwapped)) {
+      // GPON é identificador único da ONU; aceita match mesmo se cpe_sn/mac no 2º banco estiverem vazios/N/A ou com offset de MAC
+      tier = 3;
+    } else if (serialExact && (!eMac || !macNorm || macExact || macBlock)) {
+      tier = 2;
+    } else if (serialExact || gponSwapped) {
+      tier = 2;
+    } else if (macExact) {
+      tier = 1;
+    } else if (((ponSet.size === 0 && serialSet.size === 0) || (!eGpon && !eSerial)) && eMac && macNorm && areMacsCompatible(eMac, macNorm, 1)) {
+      // Sem conflito de GPON/Serial, tolera diferença de +-1 no MAC (MAC base par vs etiqueta ímpar em ONUs ZTE)
+      tier = 1;
+    }
+
+    if (tier === 0) continue;
+
+    const completeness = (eSerial ? 1 : 0) + (eMac ? 1 : 0);
+    // Prioridade: 1) Registro com senha real (evita linha antiga sem senha vencer linha da TIM com senha), 2) Tier de match, 3) Completude
+    const score = (eHasPwd ? 1000 : 0) + (tier * 10) + completeness;
+
+    if (bestScore === null || score > bestScore) {
+      bestScore = score;
+      best = e;
+    }
+  }
+
+  return best;
+}
+
+async function findEtiquetaForUnit(dbPool, { gpon, serial, mac }) {
+  if (!dbPool) return null;
+  const keys = resolveUnitLookupKeys({ gpon, serial, mac });
+  const ponArr = Array.from(keys.ponSet);
+  const serialArr = Array.from(keys.serialSet);
+  const macNorm = keys.macNorm;
+
+  if (ponArr.length === 0 && serialArr.length === 0 && !macNorm) return null;
+
+  const candidates = [];
+  const seenKeys = new Set();
+  const pushRows = (rows) => {
+    for (const row of (rows || [])) {
+      const k = `${row.gpon_sn || ''}|${row.cpe_sn || ''}|${row.mac || ''}|${row.password_router || ''}`;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        candidates.push(row);
+      }
+    }
+  };
+
+  // 1. Busca principal por GPON (cobre também ZTEGD/ZTE3 invertidos e variantes hex HWTC/ZTEG)
+  if (ponArr.length > 0) {
+    const resGpon = await dbPool.query(
+      `SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
+       FROM etiquetas_scan_onu
+       WHERE UPPER(TRIM(gpon_sn)) = ANY($1)`,
+      [ponArr]
+    );
+    pushRows(resGpon.rows);
+  }
+
+  // 2. Se ainda não encontrou linha com senha válida, busca também por Serial (cpe_sn)
+  let currentBest = pickBestEtiquetaCandidate(candidates, keys);
+  if ((!currentBest || !hasValidPassword(currentBest.password_router)) && serialArr.length > 0) {
+    const resSerial = await dbPool.query(
+      `SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
+       FROM etiquetas_scan_onu
+       WHERE UPPER(TRIM(cpe_sn)) = ANY($1)`,
+      [serialArr]
+    );
+    pushRows(resSerial.rows);
+    currentBest = pickBestEtiquetaCandidate(candidates, keys);
+  }
+
+  // 3. Se ainda não encontrou linha com senha válida, busca por MAC (exato e, para MAC hex de 12 dígitos, também +-1 do mesmo OUI)
+  if ((!currentBest || !hasValidPassword(currentBest.password_router)) && macNorm) {
+    const macLookupSet = new Set([macNorm]);
+    if (macNorm.length === 12 && /^[0-9A-F]{12}$/.test(macNorm)) {
+      const oui = macNorm.slice(0, 6);
+      const nic = parseInt(macNorm.slice(6), 16);
+      if (nic > 0) macLookupSet.add(oui + (nic - 1).toString(16).toUpperCase().padStart(6, '0'));
+      if (nic < 0xFFFFFF) macLookupSet.add(oui + (nic + 1).toString(16).toUpperCase().padStart(6, '0'));
+    }
+    const macLookupArr = Array.from(macLookupSet);
+    const resMac = await dbPool.query(
+      `SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
+       FROM etiquetas_scan_onu
+       WHERE UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = ANY($1)
+          OR UPPER(TRIM(mac)) = ANY($1)`,
+      [macLookupArr]
+    );
+    pushRows(resMac.rows);
+    currentBest = pickBestEtiquetaCandidate(candidates, keys);
+  }
+
+  return currentBest;
+}
+
 // REST API Endpoints
 
 // MinIO Presign Upload
@@ -1119,7 +1333,7 @@ app.post('/api/recebimentos', async (req, res) => {
   let cleanPon = sanitizeDataCode(rawPon);
   let cleanMac = sanitizeDataCode(rawMac);
 
-  const isF6600P = body.modelo && body.modelo.trim().toUpperCase().includes('F6600P');
+  const isF6600P = body.modelo && body.modelo.trim().toUpperCase().includes('F6600');
   const isNP7287 = body.modelo && body.modelo.trim().toUpperCase().includes('NP7287');
   const isHG8145 = body.modelo && (body.modelo.trim().toUpperCase().includes('HG8145') || body.modelo.trim().toUpperCase().includes('8145X6'));
   const hasPasswordCheck = isF6600P || isNP7287 || isHG8145;
@@ -1129,61 +1343,15 @@ app.post('/api/recebimentos', async (req, res) => {
 
   try {
     if (hasPasswordCheck) {
-      if (secondPool && (cleanPon || cleanSerial)) {
+      if (secondPool && (cleanPon || cleanSerial || cleanMac)) {
         try {
-          let ponAlt = '';
-          if (cleanPon) {
-            if (cleanPon.startsWith('HWTC')) {
-              ponAlt = '48575443' + cleanPon.slice(4);
-            } else if (cleanPon.startsWith('48575443')) {
-              ponAlt = 'HWTC' + cleanPon.slice(8);
-            }
-          }
+          const etiqueta = await findEtiquetaForUnit(secondPool, {
+            gpon: cleanPon,
+            serial: cleanSerial,
+            mac: cleanMac
+          });
 
-          let checkRes;
-          const cleanMacNorm = cleanMac ? cleanMac.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-
-          // Busca estrita conjunta: os 3 campos (GPON + Serial + MAC) DEVEM coincidir juntos
-          if ((cleanPon || ponAlt) && cleanSerial && cleanMacNorm) {
-            const strict3Query = `
-              SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-              FROM etiquetas_scan_onu
-              WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-                AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-                AND ( UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = $4 OR UPPER(TRIM(mac)) = $4 )
-              LIMIT 1
-            `;
-            checkRes = await secondPool.query(strict3Query, [cleanPon || '', ponAlt || '', cleanSerial, cleanMacNorm]);
-          } else if ((cleanPon || ponAlt) && cleanSerial) {
-            const strict2Query = `
-              SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-              FROM etiquetas_scan_onu
-              WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-                AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-              LIMIT 1
-            `;
-            checkRes = await secondPool.query(strict2Query, [cleanPon || '', ponAlt || '', cleanSerial]);
-          } else if (cleanPon || ponAlt) {
-            const strict1Query = `
-              SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-              FROM etiquetas_scan_onu
-              WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1))
-                 OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) )
-              LIMIT 1
-            `;
-            checkRes = await secondPool.query(strict1Query, [cleanPon || '', ponAlt || '']);
-          } else if (cleanSerial) {
-            const serialQuery = `
-              SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-              FROM etiquetas_scan_onu
-              WHERE UPPER(TRIM(cpe_sn)) = UPPER(TRIM($1))
-              LIMIT 1
-            `;
-            checkRes = await secondPool.query(serialQuery, [cleanSerial]);
-          }
-
-          if (checkRes && checkRes.rows.length > 0) {
-            const etiqueta = checkRes.rows[0];
+          if (etiqueta) {
             const hasPassword = hasValidPassword(etiqueta.password_router);
 
             if (hasPassword) {
@@ -1199,16 +1367,19 @@ app.post('/api/recebimentos', async (req, res) => {
                 destinoTipo = 'engenharia';
               }
             }
-            // Atualiza cpe_sn e mac no segundo banco com o que foi bipado no recebimento
+            // Completa cpe_sn e mac no segundo banco apenas onde estiverem vazios ou 'N/A'
             try {
-              const targetGpon = cleanPon || etiqueta.gpon_sn;
-              if (targetGpon && (cleanSerial || cleanMac)) {
+              const resolved = resolveUnitLookupKeys({ gpon: cleanPon, serial: cleanSerial, mac: cleanMac });
+              const targetGpon = !isPlaceholderValue(etiqueta.gpon_sn) ? etiqueta.gpon_sn.trim() : resolved.effectivePon;
+              const fillSerial = resolved.effectiveSerial || null;
+              const fillMac = resolved.macNorm || null;
+              if (targetGpon && (fillSerial || fillMac)) {
                 await secondPool.query(`
                   UPDATE etiquetas_scan_onu
-                  SET cpe_sn = COALESCE($1, cpe_sn),
-                      mac = COALESCE($2, mac)
+                  SET cpe_sn = CASE WHEN cpe_sn IS NULL OR TRIM(cpe_sn) = '' OR UPPER(TRIM(cpe_sn)) = 'N/A' THEN COALESCE($1, cpe_sn) ELSE cpe_sn END,
+                      mac = CASE WHEN mac IS NULL OR TRIM(mac) = '' OR UPPER(TRIM(mac)) = 'N/A' THEN COALESCE($2, mac) ELSE mac END
                   WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($3))
-                `, [cleanSerial || null, cleanMac || null, targetGpon]);
+                `, [fillSerial, fillMac, targetGpon]);
               }
             } catch (updSecErr) {
               console.error('Erro ao atualizar cpe_sn/mac em etiquetas_scan_onu no recebimento:', updSecErr.message);
@@ -1718,38 +1889,20 @@ app.get('/api/etiquetas/lookup', async (req, res) => {
   const cleanMac = mac ? sanitizeDataCode(String(mac)) : '';
 
   try {
-    let result;
-    if (cleanPon && cleanSerial && cleanMac) {
-      const query = `
-        SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-        FROM etiquetas_scan_onu
-        WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1))
-          AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($2))
-          AND ( UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = $3 OR UPPER(TRIM(mac)) = $3 )
-        LIMIT 1
-      `;
-      result = await secondPool.query(query, [cleanPon, cleanSerial, cleanMac]);
-    } else {
-      const query = `
-        SELECT gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
-        FROM etiquetas_scan_onu
-        WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR UPPER(TRIM(cpe_sn)) = UPPER(TRIM($1))
-        ORDER BY (CASE WHEN cpe_sn IS NOT NULL AND cpe_sn != '' AND UPPER(cpe_sn) != 'N/A' THEN 1 ELSE 0 END) DESC,
-                 (CASE WHEN mac IS NOT NULL AND mac != '' AND UPPER(mac) != 'N/A' THEN 1 ELSE 0 END) DESC
-        LIMIT 1
-      `;
-      result = await secondPool.query(query, [cleanPon || cleanSerial]);
-    }
-    if (result.rows.length > 0) {
-      const row = result.rows[0];
-      const cleanSerial = (row.cpe_sn && row.cpe_sn.trim().toUpperCase() !== 'N/A') ? row.cpe_sn.trim() : null;
-      const cleanMac = (row.mac && row.mac.trim().toUpperCase() !== 'N/A') ? row.mac.trim() : null;
+    const row = await findEtiquetaForUnit(secondPool, {
+      gpon: cleanPon,
+      serial: cleanSerial,
+      mac: cleanMac
+    });
+    if (row) {
+      const foundSerial = !isPlaceholderValue(row.cpe_sn) ? row.cpe_sn.trim() : null;
+      const foundMac = !isPlaceholderValue(row.mac) ? row.mac.trim() : null;
       return res.json({
         found: true,
         data: {
           gpon_sn: row.gpon_sn ? row.gpon_sn.trim() : cleanPon,
-          cpe_sn: cleanSerial,
-          mac: cleanMac,
+          cpe_sn: foundSerial,
+          mac: foundMac,
           fabricante: row.fabricante,
           modelo: row.modelo,
           has_password: hasValidPassword(row.password_router)
@@ -1859,10 +2012,14 @@ async function updateBatchEtiquetas(items, clientOrPool) {
     const query = `
       UPDATE etiquetas_scan_onu AS e
       SET 
-        cpe_sn = COALESCE(v.cpe_sn, e.cpe_sn),
-        mac = COALESCE(v.mac, e.mac)
+        cpe_sn = CASE WHEN e.cpe_sn IS NULL OR TRIM(e.cpe_sn) = '' OR UPPER(TRIM(e.cpe_sn)) = 'N/A' THEN COALESCE(v.cpe_sn, e.cpe_sn) ELSE e.cpe_sn END,
+        mac = CASE WHEN e.mac IS NULL OR TRIM(e.mac) = '' OR UPPER(TRIM(e.mac)) = 'N/A' THEN COALESCE(v.mac, e.mac) ELSE e.mac END
       FROM (VALUES ${valueClauses.join(', ')}) AS v(gpon_sn, cpe_sn, mac)
       WHERE UPPER(TRIM(e.gpon_sn)) = UPPER(TRIM(v.gpon_sn))
+        AND (
+          (e.cpe_sn IS NULL OR TRIM(e.cpe_sn) = '' OR UPPER(TRIM(e.cpe_sn)) = 'N/A')
+          OR (e.mac IS NULL OR TRIM(e.mac) = '' OR UPPER(TRIM(e.mac)) = 'N/A')
+        )
     `;
     const res = await clientOrPool.query(query, params);
     totalUpdated += (res.rowCount || 0);
@@ -1916,32 +2073,37 @@ async function handleSyncUnits(req, res, forcedModelo) {
       });
     }
 
-    // 2. Collect all GPON identifiers
+    // 2. Collect all GPON identifiers (incluindo inversões ZTEGD/ZTE3 e variantes hex HWTC/ZTEG)
+    const rowKeysList = rows.map(r => resolveUnitLookupKeys({
+      gpon: r.gpon_id,
+      serial: r.serial_number,
+      mac: r.mac
+    }));
+
     const gponSet = new Set();
-    for (const r of rows) {
-      const gponVal = r.gpon_id ? r.gpon_id.trim().toUpperCase() : '';
-      if (gponVal) {
-        gponSet.add(gponVal);
-        if (gponVal.startsWith('HWTC')) {
-          gponSet.add('48575443' + gponVal.slice(4));
-        } else if (gponVal.startsWith('48575443')) {
-          gponSet.add('HWTC' + gponVal.slice(8));
-        }
-      } else if (r.serial_number) {
-        const serVal = r.serial_number.trim().toUpperCase();
-        if (serVal.startsWith('ZTE3') || serVal.startsWith('ZTEG') || serVal.startsWith('TLCT') || serVal.startsWith('HWTC') || serVal.startsWith('48575443')) {
-          gponSet.add(serVal);
-          if (serVal.startsWith('HWTC')) {
-            gponSet.add('48575443' + serVal.slice(4));
-          } else if (serVal.startsWith('48575443')) {
-            gponSet.add('HWTC' + serVal.slice(8));
-          }
-        }
-      }
+    for (const k of rowKeysList) {
+      k.ponSet.forEach(v => gponSet.add(v));
     }
 
     const gponArray = Array.from(gponSet);
-    const etiquetasMap = new Map();
+    const etiquetasByGpon = new Map();
+    const etiquetasBySerial = new Map();
+    const etiquetasByMac = new Map();
+
+    const addToIndex = (map, key, obj) => {
+      if (!key) return;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(obj);
+    };
+
+    const normalizeEtiqRow = (r) => ({
+      gpon_sn: r.gpon_sn ? String(r.gpon_sn).trim().toUpperCase() : null,
+      cpe_sn: r.cpe_sn ? String(r.cpe_sn).trim() : null,
+      mac: r.mac ? String(r.mac).trim() : null,
+      fabricante: r.fabricante,
+      modelo: r.modelo,
+      password_router: r.password_router ? String(r.password_router).trim() : null
+    });
 
     const chunkSize = 500;
     for (let i = 0; i < gponArray.length; i += chunkSize) {
@@ -1952,19 +2114,67 @@ async function handleSyncUnits(req, res, forcedModelo) {
         WHERE UPPER(TRIM(gpon_sn)) = ANY($1)
       `;
       const chunkRes = await secondPool.query(secondCheckQuery, [chunk]);
-      chunkRes.rows.forEach(r => {
-        const key = r.gpon_sn;
-        if (!etiquetasMap.has(key)) {
-          etiquetasMap.set(key, []);
+      chunkRes.rows.forEach(row => {
+        const obj = normalizeEtiqRow(row);
+        if (obj.gpon_sn) addToIndex(etiquetasByGpon, obj.gpon_sn, obj);
+      });
+    }
+
+    // 2b. Para unidades que não acharam senha via gpon_sn, busca fallback em lote por cpe_sn e MAC (+-1)
+    const missingSerialSet = new Set();
+    const missingMacSet = new Set();
+    for (let idx = 0; idx < rows.length; idx++) {
+      const k = rowKeysList[idx];
+      const gponCands = [];
+      k.ponSet.forEach(v => {
+        const list = etiquetasByGpon.get(v);
+        if (list) gponCands.push(...list);
+      });
+      const preliminary = pickBestEtiquetaCandidate(gponCands, k);
+      if (!preliminary || !hasValidPassword(preliminary.password_router)) {
+        k.serialSet.forEach(s => missingSerialSet.add(s));
+        if (k.macNorm) {
+          missingMacSet.add(k.macNorm);
+          if (k.macNorm.length === 12 && /^[0-9A-F]{12}$/.test(k.macNorm)) {
+            const oui = k.macNorm.slice(0, 6);
+            const nic = parseInt(k.macNorm.slice(6), 16);
+            if (nic > 0) missingMacSet.add(oui + (nic - 1).toString(16).toUpperCase().padStart(6, '0'));
+            if (nic < 0xFFFFFF) missingMacSet.add(oui + (nic + 1).toString(16).toUpperCase().padStart(6, '0'));
+          }
         }
-        etiquetasMap.get(key).push({
-          gpon_sn: r.gpon_sn,
-          cpe_sn: r.cpe_sn ? r.cpe_sn.trim() : null,
-          mac: r.mac ? r.mac.trim() : null,
-          fabricante: r.fabricante,
-          modelo: r.modelo,
-          password_router: r.password_router ? r.password_router.trim() : null
-        });
+      }
+    }
+
+    const missingSerialArr = Array.from(missingSerialSet);
+    for (let i = 0; i < missingSerialArr.length; i += chunkSize) {
+      const chunk = missingSerialArr.slice(i, i + chunkSize);
+      const resSer = await secondPool.query(
+        `SELECT UPPER(TRIM(gpon_sn)) AS gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
+         FROM etiquetas_scan_onu
+         WHERE UPPER(TRIM(cpe_sn)) = ANY($1)`,
+        [chunk]
+      );
+      resSer.rows.forEach(row => {
+        const obj = normalizeEtiqRow(row);
+        const sKey = isPlaceholderValue(obj.cpe_sn) ? '' : sanitizeDataCode(obj.cpe_sn);
+        if (sKey) addToIndex(etiquetasBySerial, sKey, obj);
+      });
+    }
+
+    const missingMacArr = Array.from(missingMacSet);
+    for (let i = 0; i < missingMacArr.length; i += chunkSize) {
+      const chunk = missingMacArr.slice(i, i + chunkSize);
+      const resMac = await secondPool.query(
+        `SELECT UPPER(TRIM(gpon_sn)) AS gpon_sn, cpe_sn, mac, fabricante, modelo, password_router
+         FROM etiquetas_scan_onu
+         WHERE UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = ANY($1)
+            OR UPPER(TRIM(mac)) = ANY($1)`,
+        [chunk]
+      );
+      resMac.rows.forEach(row => {
+        const obj = normalizeEtiqRow(row);
+        const mKey = normalizeMacCode(obj.mac);
+        if (mKey) addToIndex(etiquetasByMac, mKey, obj);
       });
     }
 
@@ -1978,44 +2188,44 @@ async function handleSyncUnits(req, res, forcedModelo) {
     const toUpdateSecondDb = [];
     const sampleResults = [];
 
-    for (const r of rows) {
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      const keys = rowKeysList[idx];
       let cleanPon = r.gpon_id ? r.gpon_id.trim().toUpperCase() : '';
       let cleanSerial = r.serial_number ? r.serial_number.trim().toUpperCase() : '';
       let cleanMac = r.mac ? r.mac.trim().toUpperCase() : '';
 
       // If gpon_id was empty but serial contains the GPON
-      if (!cleanPon && cleanSerial && (cleanSerial.startsWith('ZTE3') || cleanSerial.startsWith('ZTEG') || cleanSerial.startsWith('TLCT') || cleanSerial.startsWith('HWTC') || cleanSerial.startsWith('48575443'))) {
-        cleanPon = cleanSerial;
+      if (!cleanPon && keys.effectivePon) {
+        cleanPon = keys.effectivePon;
       }
 
-      let candidateList = cleanPon ? (etiquetasMap.get(cleanPon) || []) : [];
-      if (candidateList.length === 0 && cleanPon) {
-        if (cleanPon.startsWith('HWTC')) {
-          candidateList = etiquetasMap.get('48575443' + cleanPon.slice(4)) || [];
-        } else if (cleanPon.startsWith('48575443')) {
-          candidateList = etiquetasMap.get('HWTC' + cleanPon.slice(8)) || [];
+      const candidateList = [];
+      const seenCand = new Set();
+      const pushCandList = (list) => {
+        if (!list) return;
+        for (const item of list) {
+          const ck = `${item.gpon_sn || ''}|${item.cpe_sn || ''}|${item.mac || ''}|${item.password_router || ''}`;
+          if (!seenCand.has(ck)) {
+            seenCand.add(ck);
+            candidateList.push(item);
+          }
+        }
+      };
+
+      keys.ponSet.forEach(v => pushCandList(etiquetasByGpon.get(v)));
+      keys.serialSet.forEach(v => pushCandList(etiquetasBySerial.get(v)));
+      if (keys.macNorm) {
+        pushCandList(etiquetasByMac.get(keys.macNorm));
+        if (keys.macNorm.length === 12 && /^[0-9A-F]{12}$/.test(keys.macNorm)) {
+          const oui = keys.macNorm.slice(0, 6);
+          const nic = parseInt(keys.macNorm.slice(6), 16);
+          if (nic > 0) pushCandList(etiquetasByMac.get(oui + (nic - 1).toString(16).toUpperCase().padStart(6, '0')));
+          if (nic < 0xFFFFFF) pushCandList(etiquetasByMac.get(oui + (nic + 1).toString(16).toUpperCase().padStart(6, '0')));
         }
       }
 
-      let etiqueta = null;
-      if (candidateList.length > 0) {
-        const cleanMacNorm = cleanMac ? cleanMac.replace(/[^A-Za-z0-9]/g, '') : '';
-        // Busca estrita conjunta: os 3 campos (GPON + Serial + MAC) DEVEM coincidir juntos
-        if (cleanPon && cleanSerial && cleanMacNorm) {
-          etiqueta = candidateList.find(e => {
-            const eSerial = e.cpe_sn ? e.cpe_sn.trim().toUpperCase() : '';
-            const eMacNorm = e.mac ? e.mac.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-            return eSerial === cleanSerial && eMacNorm === cleanMacNorm;
-          }) || null;
-        } else if (cleanPon && cleanSerial) {
-          etiqueta = candidateList.find(e => {
-            const eSerial = e.cpe_sn ? e.cpe_sn.trim().toUpperCase() : '';
-            return eSerial === cleanSerial;
-          }) || null;
-        } else {
-          etiqueta = candidateList[0];
-        }
-      }
+      const etiqueta = pickBestEtiquetaCandidate(candidateList, keys);
 
       const hasPassword = etiqueta && hasValidPassword(etiqueta.password_router);
       const newSuperUser = hasPassword ? 'Sim' : 'Não';
@@ -2033,14 +2243,14 @@ async function handleSyncUnits(req, res, forcedModelo) {
 
       if (etiqueta) {
         // Complete serial if missing or N/A
-        if ((!newSerial || newSerial === '' || newSerial === 'N/A') && etiqueta.cpe_sn) {
+        if (isPlaceholderValue(newSerial) && !isPlaceholderValue(etiqueta.cpe_sn)) {
           newSerial = sanitizeDataCode(etiqueta.cpe_sn);
           completedSerialsCount++;
           needsMainUpdate = true;
         }
 
         // Complete mac if missing or N/A
-        if ((!newMac || newMac === '' || newMac === 'N/A') && etiqueta.mac) {
+        if (isPlaceholderValue(newMac) && !isPlaceholderValue(etiqueta.mac)) {
           newMac = sanitizeDataCode(etiqueta.mac);
           completedMacsCount++;
           needsMainUpdate = true;
@@ -2053,12 +2263,15 @@ async function handleSyncUnits(req, res, forcedModelo) {
           needsMainUpdate = true;
         }
 
-        // Atualiza cpe_sn e mac no segundo banco com o que foi bipado no recebimento
-        if (newSerial || newMac) {
+        // Atualiza cpe_sn e mac no segundo banco apenas onde estiverem vazios/N/A
+        const targetGpon2 = !isPlaceholderValue(etiqueta.gpon_sn) ? etiqueta.gpon_sn : keys.effectivePon;
+        const fillSerial2 = !isPlaceholderValue(keys.effectiveSerial) ? keys.effectiveSerial : (!isPlaceholderValue(newSerial) ? newSerial : null);
+        const fillMac2 = !isPlaceholderValue(newMac) ? normalizeMacCode(newMac) : null;
+        if (targetGpon2 && (isPlaceholderValue(etiqueta.cpe_sn) || isPlaceholderValue(etiqueta.mac)) && (fillSerial2 || fillMac2)) {
           toUpdateSecondDb.push({
-            gpon_sn: cleanPon,
-            cpe_sn: newSerial || null,
-            mac: newMac || null
+            gpon_sn: targetGpon2,
+            cpe_sn: fillSerial2,
+            mac: fillMac2
           });
         }
       }
@@ -2685,7 +2898,7 @@ const DEFAULT_MODELS_SEED = [
 
 // App Version Check for Auto-Update
 app.get('/api/version', (req, res) => {
-  res.json({ version: 'v1.6.3' });
+  res.json({ version: 'v1.6.4' });
 });
 
 // GET all models from Postgres
@@ -4046,7 +4259,7 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
       for (const cand of candidates) {
         if (cand) {
           const c = String(cand).trim().toUpperCase();
-          if (c.startsWith('ZTE3') || c.startsWith('ZTEG') || c.startsWith('TLCT') || c.startsWith('HWTC') || c.startsWith('48575443')) {
+          if (c.startsWith('ZTE3') || c.startsWith('ZTEG') || c.startsWith('5A544547') || c.startsWith('TLCT') || c.startsWith('HWTC') || c.startsWith('48575443')) {
             searchPon = c;
             break;
           }
@@ -4054,7 +4267,7 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
       }
     }
 
-    if (!unitGpon && searchPon && (searchPon.startsWith('ZTE3') || searchPon.startsWith('ZTEG') || searchPon.startsWith('TLCT') || searchPon.startsWith('HWTC') || searchPon.startsWith('48575443'))) {
+    if (!unitGpon && searchPon && (searchPon.startsWith('ZTE3') || searchPon.startsWith('ZTEG') || searchPon.startsWith('5A544547') || searchPon.startsWith('TLCT') || searchPon.startsWith('HWTC') || searchPon.startsWith('48575443'))) {
       unitGpon = searchPon;
     }
 
@@ -4069,7 +4282,7 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
       for (const cand of candidatesMac) {
         if (cand) {
           const c = String(cand).trim().toUpperCase().replace(/[^A-Za-z0-9]/g, '');
-          if (c.length === 12 && !c.startsWith('2102315') && !c.startsWith('T25') && !c.startsWith('ZTE') && !c.startsWith('TLCT') && !c.startsWith('HWTC') && !c.startsWith('48575443')) {
+          if (c.length === 12 && !c.startsWith('2102315') && !c.startsWith('T25') && !c.startsWith('ZTE') && !c.startsWith('5A544547') && !c.startsWith('TLCT') && !c.startsWith('HWTC') && !c.startsWith('48575443')) {
             searchMac = c;
             break;
           }
@@ -4078,9 +4291,10 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
     }
     const searchMacNorm = searchMac ? searchMac.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
 
-    const isF6600P = (unitModelo || '').toUpperCase().includes('F6600P') ||
-                     (preAlerta?.descricao || '').toUpperCase().includes('F6600P') ||
-                     (searchPon && (searchPon.startsWith('ZTE3') || searchPon.startsWith('ZTEG')));
+    const isF6600P = (unitModelo || '').toUpperCase().includes('F6600') ||
+                     (preAlerta?.descricao || '').toUpperCase().includes('F6600') ||
+                     (searchPon && (searchPon.startsWith('ZTE3') || searchPon.startsWith('ZTEG') || searchPon.startsWith('5A544547'))) ||
+                     (searchSerial && (searchSerial.startsWith('ZTE3') || searchSerial.startsWith('ZTEG') || searchSerial.startsWith('5A544547')));
 
     const isNP7287 = (unitModelo || '').toUpperCase().includes('NP7287') ||
                      (preAlerta?.descricao || '').toUpperCase().includes('NP7287') ||
@@ -4102,65 +4316,13 @@ app.get('/api/consulta-unidade/:query', async (req, res) => {
     // Consulta de senha no 2º banco para F6600P, NP7287 e HG8145 (tanto para recebidas quanto para aguardando recebimento)
     if (shouldCheckPassword && secondPool && (searchPon || searchSerial || searchMacNorm)) {
       try {
-        let ponAlt = '';
-        if (searchPon) {
-          if (searchPon.startsWith('HWTC')) {
-            ponAlt = '48575443' + searchPon.slice(4);
-          } else if (searchPon.startsWith('48575443')) {
-            ponAlt = 'HWTC' + searchPon.slice(8);
-          }
-        }
+        const etiq = await findEtiquetaForUnit(secondPool, {
+          gpon: searchPon,
+          serial: searchSerial,
+          mac: searchMacNorm
+        });
 
-        let chk;
-        // Busca estrita conjunta: os 3 campos (GPON + Serial + MAC) DEVEM coincidir juntos
-        if ((searchPon || ponAlt) && searchSerial && searchMacNorm) {
-          chk = await secondPool.query(
-            `SELECT password_router, modelo, fabricante, cpe_sn, mac 
-             FROM etiquetas_scan_onu 
-             WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-               AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-               AND ( UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = $4 OR UPPER(TRIM(mac)) = $4 )
-             LIMIT 1`,
-            [searchPon || '', ponAlt || '', searchSerial, searchMacNorm]
-          );
-        } else if ((searchPon || ponAlt) && searchSerial) {
-          chk = await secondPool.query(
-            `SELECT password_router, modelo, fabricante, cpe_sn, mac 
-             FROM etiquetas_scan_onu 
-             WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-               AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-             LIMIT 1`,
-            [searchPon || '', ponAlt || '', searchSerial]
-          );
-        } else if (searchPon || ponAlt) {
-          chk = await secondPool.query(
-            `SELECT password_router, modelo, fabricante, cpe_sn, mac 
-             FROM etiquetas_scan_onu 
-             WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1))
-                OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) )
-             LIMIT 1`,
-            [searchPon || '', ponAlt || '']
-          );
-        } else if (searchSerial) {
-          chk = await secondPool.query(
-            `SELECT password_router, modelo, fabricante, cpe_sn, mac 
-             FROM etiquetas_scan_onu 
-             WHERE UPPER(TRIM(cpe_sn)) = UPPER(TRIM($1))
-             LIMIT 1`,
-            [searchSerial]
-          );
-        } else if (searchMacNorm) {
-          chk = await secondPool.query(
-            `SELECT password_router, modelo, fabricante, cpe_sn, mac 
-             FROM etiquetas_scan_onu 
-             WHERE UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = $1 OR UPPER(TRIM(mac)) = $1
-             LIMIT 1`,
-            [searchMacNorm]
-          );
-        }
-
-        if (chk && chk.rows.length > 0) {
-          const etiq = chk.rows[0];
+        if (etiq) {
           const hasPassword = hasValidPassword(etiq.password_router);
           superUserVal = hasPassword ? 'Sim' : 'Não';
 
@@ -4540,59 +4702,18 @@ async function handleEditarSeries(req, res) {
     const matchedValue = preMatch ? preMatch.serial : null;
 
     let superUserEdit = null;
-    const isF6600PEdit = cleanModelo && cleanModelo.toUpperCase().includes('F6600P');
+    const isF6600PEdit = cleanModelo && cleanModelo.toUpperCase().includes('F6600');
     const isNP7287Edit = cleanModelo && cleanModelo.toUpperCase().includes('NP7287');
     const isHG8145Edit = cleanModelo && (cleanModelo.toUpperCase().includes('HG8145') || cleanModelo.toUpperCase().includes('8145X6'));
     if (isF6600PEdit || isNP7287Edit || isHG8145Edit) {
-      if (secondPool && (cleanNewGpon || cleanNewSerial)) {
+      if (secondPool && (cleanNewGpon || cleanNewSerial || cleanNewMac)) {
         try {
-          let editPonAlt = '';
-          if (cleanNewGpon) {
-            if (cleanNewGpon.startsWith('HWTC')) {
-              editPonAlt = '48575443' + cleanNewGpon.slice(4);
-            } else if (cleanNewGpon.startsWith('48575443')) {
-              editPonAlt = 'HWTC' + cleanNewGpon.slice(8);
-            }
-          }
-          const cleanNewMacNorm = cleanNewMac ? cleanNewMac.replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-
-          let chk;
-          // Busca estrita conjunta: os 3 campos (GPON + Serial + MAC) DEVEM coincidir juntos
-          if ((cleanNewGpon || editPonAlt) && cleanNewSerial && cleanNewMacNorm) {
-            chk = await secondPool.query(`
-              SELECT password_router FROM etiquetas_scan_onu 
-              WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-                AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-                AND ( UPPER(REPLACE(REPLACE(TRIM(mac), ':', ''), '-', '')) = $4 OR UPPER(TRIM(mac)) = $4 )
-              LIMIT 1
-            `, [cleanNewGpon || '', editPonAlt || '', cleanNewSerial, cleanNewMacNorm]);
-          } else if ((cleanNewGpon || editPonAlt) && cleanNewSerial) {
-            chk = await secondPool.query(`
-              SELECT password_router FROM etiquetas_scan_onu 
-              WHERE ( UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1)) OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) ) )
-                AND UPPER(TRIM(cpe_sn)) = UPPER(TRIM($3))
-              LIMIT 1
-            `, [cleanNewGpon || '', editPonAlt || '', cleanNewSerial]);
-          } else if (cleanNewGpon || editPonAlt) {
-            chk = await secondPool.query(`
-              SELECT password_router FROM etiquetas_scan_onu 
-              WHERE UPPER(TRIM(gpon_sn)) = UPPER(TRIM($1))
-                 OR ( $2 != '' AND UPPER(TRIM(gpon_sn)) = UPPER(TRIM($2)) )
-              LIMIT 1
-            `, [cleanNewGpon || '', editPonAlt || '']);
-          } else if (cleanNewSerial) {
-            chk = await secondPool.query(`
-              SELECT password_router FROM etiquetas_scan_onu 
-              WHERE UPPER(TRIM(cpe_sn)) = UPPER(TRIM($1))
-              LIMIT 1
-            `, [cleanNewSerial]);
-          }
-
-          if (chk && chk.rows.length > 0) {
-            superUserEdit = hasValidPassword(chk.rows[0].password_router) ? 'Sim' : 'Não';
-          } else {
-            superUserEdit = 'Não';
-          }
+          const etiqEdit = await findEtiquetaForUnit(secondPool, {
+            gpon: cleanNewGpon,
+            serial: cleanNewSerial,
+            mac: cleanNewMac
+          });
+          superUserEdit = (etiqEdit && hasValidPassword(etiqEdit.password_router)) ? 'Sim' : 'Não';
         } catch (e) {
           superUserEdit = 'Não';
         }
