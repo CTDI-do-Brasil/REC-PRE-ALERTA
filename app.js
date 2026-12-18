@@ -909,6 +909,158 @@ function setupAdminListeners() {
     setupSyncButton('btn-sync-np7287', 'sync-np7287-status', '/api/admin/sync-np7287', 'NP7287');
     setupSyncButton('btn-sync-hg8145', 'sync-hg8145-status', '/api/admin/sync-hg8145', 'HG8145X6-10');
 
+    // Diagnóstico de Senhas (2º Banco / TIM - somente leitura, Admin)
+    const diagInput = document.getElementById('admin-diag-senhas-input');
+    const btnDiagRun = document.getElementById('btn-admin-diag-senhas');
+    const btnDiagCopy = document.getElementById('btn-admin-diag-copiar');
+    const btnDiagClear = document.getElementById('btn-admin-diag-limpar');
+    const diagResultEl = document.getElementById('admin-diag-senhas-resultado');
+    let lastDiagPlainText = '';
+
+    if (btnDiagClear) {
+        btnDiagClear.addEventListener('click', () => {
+            if (diagInput) diagInput.value = '';
+            if (diagResultEl) {
+                diagResultEl.innerHTML = '';
+                diagResultEl.classList.add('hidden');
+            }
+            if (btnDiagCopy) btnDiagCopy.classList.add('hidden');
+            lastDiagPlainText = '';
+        });
+    }
+
+    if (btnDiagCopy) {
+        btnDiagCopy.addEventListener('click', async () => {
+            if (!lastDiagPlainText) return;
+            try {
+                await navigator.clipboard.writeText(lastDiagPlainText);
+                const orig = btnDiagCopy.textContent;
+                btnDiagCopy.textContent = '✅ Copiado!';
+                setTimeout(() => { btnDiagCopy.textContent = orig; }, 2000);
+            } catch (e) {
+                alert('Não foi possível copiar automaticamente. Selecione o texto manualmente.');
+            }
+        });
+    }
+
+    if (btnDiagRun) {
+        btnDiagRun.addEventListener('click', async () => {
+            if (!currentUser || currentUser.level !== 'admin') {
+                alert('Acesso negado: apenas Administradores.');
+                return;
+            }
+            const texto = diagInput ? diagInput.value.trim() : '';
+            if (!texto) {
+                alert('Cole ao menos uma linha com GPON, Serial ou MAC.');
+                if (diagInput) diagInput.focus();
+                return;
+            }
+
+            btnDiagRun.disabled = true;
+            const origHtml = btnDiagRun.innerHTML;
+            btnDiagRun.innerHTML = '⏳ Diagnosticando...';
+            if (diagResultEl) {
+                diagResultEl.classList.remove('hidden');
+                diagResultEl.innerHTML = '<span style="color: #93c5fd;">⏳ Consultando recebimentos e etiquetas_scan_onu...</span>';
+            }
+
+            try {
+                const res = await fetch(`${SERVER_URL.replace(/\/$/, '')}/api/admin/diagnostico-senhas`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ texto, usuario: currentUser.username })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Erro ao executar diagnóstico.');
+                }
+
+                const s = data.summary || {};
+                const rows = Array.isArray(data.resultados) ? data.resultados : [];
+
+                const plainLines = [
+                    `RESUMO: Total=${s.totalAnalisado || 0} | OK=${s.okComSenha || 0} | FaltaSync=${s.senhaNo2BancoFaltaSync || 0} | SoWebOuWifi=${s.soWebOuWifiKey || 0} | ExisteSemSenha=${s.existeSemSenha || 0} | NaoExiste2Banco=${s.naoExisteNo2Banco || 0}`,
+                    '---'
+                ];
+
+                const badgeStyleMap = {
+                    OK_COM_SENHA: 'background: rgba(16,185,129,0.2); color: #34d399; border: 1px solid rgba(16,185,129,0.45);',
+                    SENHA_NO_2_BANCO_FALTA_SYNC: 'background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid rgba(59,130,246,0.45);',
+                    SENHA_NO_2_BANCO_BLOQUEADA_POR_REGRA: 'background: rgba(168,85,247,0.2); color: #d8b4fe; border: 1px solid rgba(168,85,247,0.45);',
+                    SO_WEB_OU_WIFI_KEY: 'background: rgba(245,158,11,0.2); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45);',
+                    EXISTE_SEM_SENHA: 'background: rgba(249,115,22,0.2); color: #fb923c; border: 1px solid rgba(249,115,22,0.45);',
+                    NAO_EXISTE_NO_2_BANCO: 'background: rgba(244,63,94,0.2); color: #f87171; border: 1px solid rgba(244,63,94,0.45);'
+                };
+
+                let tableRowsHtml = '';
+                for (const r of rows) {
+                    const recTxt = r.recebimento
+                        ? `${r.recebimento.modelo || ''} | SN:${r.recebimento.serial || '-'} | GPON:${r.recebimento.gpon || '-'} | MAC:${r.recebimento.mac || '-'} | Super_User:${r.recebimento.super_user}`
+                        : 'Não recebida';
+                    const secTxt = r.linhasSegundoBanco.length === 0
+                        ? 'NENHUMA LINHA ENCONTRADA'
+                        : r.linhasSegundoBanco.map(e =>
+                            `gpon=${e.gpon_sn || 'NULL'}, cpe=${e.cpe_sn || 'NULL'}, mac=${e.mac || 'NULL'}, pwd_router=${e.password_router}, web_key=${e.web_key}, wifi_key=${e.wifi_key}, mod=${e.modelo || '-'}, dt=${e.data_leitura ? String(e.data_leitura).slice(0, 10) : '-'}${e.temCaracteresInvisiveis ? ' [SUJEIRA/CRLF]' : ''}`
+                        ).join(' || ');
+
+                    plainLines.push(`${r.gpon} | ${r.mac} | ${r.diagnostico} | REC: ${recTxt} | 2BANCO: ${secTxt}`);
+
+                    const bStyle = badgeStyleMap[r.diagnostico] || 'background: rgba(148,163,184,0.2); color: #cbd5e1;';
+                    tableRowsHtml += `
+                        <tr style="border-bottom: 1px solid rgba(148,163,184,0.15);">
+                            <td style="padding: 8px; font-family: monospace; white-space: nowrap;">
+                                <strong>${escapeHtml(r.gpon)}</strong><br>
+                                <span style="color: var(--text-secondary); font-size: 0.78rem;">${escapeHtml(r.mac)}</span>
+                            </td>
+                            <td style="padding: 8px;">
+                                <span style="display:inline-block; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; ${bStyle}">${escapeHtml(r.diagnostico)}</span>
+                                <div style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 4px;">${escapeHtml(r.motivo)}</div>
+                            </td>
+                            <td style="padding: 8px; font-size: 0.78rem; font-family: monospace;">${escapeHtml(recTxt)}</td>
+                            <td style="padding: 8px; font-size: 0.78rem; font-family: monospace;">${escapeHtml(secTxt)}</td>
+                        </tr>
+                    `;
+                }
+
+                lastDiagPlainText = plainLines.join('\n');
+                if (btnDiagCopy) btnDiagCopy.classList.remove('hidden');
+
+                if (diagResultEl) {
+                    diagResultEl.innerHTML = `
+                        <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(16,185,129,0.18); color: #34d399; font-weight: 600;">✅ OK com senha: ${s.okComSenha || 0}</span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(59,130,246,0.18); color: #93c5fd; font-weight: 600;">🔄 Falta Sync / Regra: ${s.senhaNo2BancoFaltaSync || 0}</span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(245,158,11,0.18); color: #fbbf24; font-weight: 600;">🔑 Só web/wifi_key: ${s.soWebOuWifiKey || 0}</span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(249,115,22,0.18); color: #fb923c; font-weight: 600;">⚠️ Existe sem senha: ${s.existeSemSenha || 0}</span>
+                            <span style="padding: 4px 10px; border-radius: 8px; background: rgba(244,63,94,0.18); color: #f87171; font-weight: 600;">❌ Não existe no 2º banco: ${s.naoExisteNo2Banco || 0}</span>
+                        </div>
+                        <div style="overflow-x: auto; max-height: 360px; overflow-y: auto;">
+                            <table style="width: 100%; border-collapse: collapse; text-align: left;">
+                                <thead>
+                                    <tr style="border-bottom: 1px solid rgba(148,163,184,0.3); color: var(--text-secondary); font-size: 0.78rem;">
+                                        <th style="padding: 6px 8px;">Unidade</th>
+                                        <th style="padding: 6px 8px;">Diagnóstico</th>
+                                        <th style="padding: 6px 8px;">Recebimentos</th>
+                                        <th style="padding: 6px 8px;">2º Banco (etiquetas_scan_onu)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>${tableRowsHtml}</tbody>
+                            </table>
+                        </div>
+                    `;
+                }
+            } catch (err) {
+                console.error('Erro no diagnóstico de senhas:', err);
+                if (diagResultEl) {
+                    diagResultEl.innerHTML = `<span style="color: #f87171;">❌ Erro: ${escapeHtml(err.message)}</span>`;
+                }
+            } finally {
+                btnDiagRun.disabled = false;
+                btnDiagRun.innerHTML = origHtml;
+            }
+        });
+    }
+
     const btnRepairPreAlerta = document.getElementById('btn-repair-prealerta-minio');
     if (btnRepairPreAlerta) {
         btnRepairPreAlerta.addEventListener('click', async () => {
